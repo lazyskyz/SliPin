@@ -33,7 +33,7 @@ fn icon_button(ui: &mut Ui, icon: Icon, chip: Color32, ink: Color32, tip: &str) 
 fn fmt_button(ui: &mut Ui, label: RichText, chip: Color32, tip: &str, active: bool) -> Response {
     let saved_hover = ui.visuals().widgets.hovered.bg_fill;
     ui.visuals_mut().widgets.hovered.bg_fill = chip.lerp_to_gamma(Color32::WHITE, 0.16);
-    let label = label.size(15.0);
+    let label = label.size(15.0).color(Color32::from_rgb(34, 34, 34));
     let fill = if active { chip.gamma_multiply(0.78) } else { chip };
     let mut btn = egui::Button::new(label)
         .fill(fill)
@@ -143,9 +143,14 @@ pub fn toolbar(ui: &mut Ui, note: &mut Note, actions: &mut Vec<NoteAction>) {
         ).fill(chip).corner_radius(5.0))
             .on_hover_text(crate::i18n::t("最后修改时间"));
 
+        // 删除按钮移到左侧，紧挨在时间后面。
+        if icon_button(ui, Icon::Trash, chip, ink, crate::i18n::t("删除此便签")).clicked() {
+            actions.push(NoteAction::Delete(id.clone()));
+        }
+
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             // right_to_left：先加的排在最右。最右=关闭（✕，隐藏到托盘保留数据），
-            // 往左依次是 眼睛斜线（正文可见）/ 锁定(图钉) / 置顶(三层棱形) / 删除。
+            // 往左依次是 眼睛斜线（正文可见）/ 锁定(图钉) / 置顶(三层棱形)。
             // 关闭与删除语义不同：关闭只隐藏、数据还在，可从托盘/场景重新打开；
             // 删除会连 .md 一起删掉。两者都用图标，靠 tooltip 区分。
             if icon_button(ui, Icon::Close, chip, ink, crate::i18n::t("关闭此便签（隐藏到托盘，数据保留）")).clicked() {
@@ -179,10 +184,7 @@ pub fn toolbar(ui: &mut Ui, note: &mut Note, actions: &mut Vec<NoteAction>) {
             ).clicked() {
                 actions.push(NoteAction::SetTopmost(id.clone(), !note.topmost));
             }
-            if icon_button(ui, Icon::Trash, chip, ink, crate::i18n::t("删除此便签")).clicked() {
-                actions.push(NoteAction::Delete(id.clone()));
-            }
-            // 齿轮（最左）：设置菜单。right_to_left 里后加的排在删除左侧。
+            // 齿轮（最左）：设置菜单。right_to_left 里后加的排在置顶左侧。
             gear_menu_button(ui, chip, ink, &id, actions);
         });
     });
@@ -1095,7 +1097,7 @@ pub fn format_bar(
                 // 不再单独放 v 箭头按钮，省出的宽度留给按钮文字。
                 let cur_level = note.edit_rich.as_ref().and_then(|r| r.styles.get(sel_a)).map(|s| s.heading).unwrap_or(0);
                 let h_label = match cur_level { 1 => crate::i18n::t("标题"), 2 => crate::i18n::t("副标题"), _ => "H1" };
-                let h_btn = egui::Button::new(RichText::new(h_label).size(15.0))
+                let h_btn = egui::Button::new(RichText::new(h_label).size(15.0).color(bar_ink))
                     .min_size(egui::vec2(44.0, 26.0))
                     .fill(bar_chip)
                     .corner_radius(5.0);
@@ -1389,7 +1391,6 @@ pub enum ReminderPick {
 /// 提醒选项的公共渲染：底栏铃铛菜单与快捷键对话框（Ctrl+Shift+R）共用。
 /// 点击任一项即 push SetReminder 或 OpenCustomReminder，调用方据此关闭菜单/弹窗。
 pub fn reminder_picker_contents(ui: &mut Ui, note_id: &str, actions: &mut Vec<NoteAction>) -> ReminderPick {
-    ui.label(RichText::new(crate::i18n::t("到期提醒")).small().strong());
     let mut picked = ReminderPick::None;
     if ui.button(crate::i18n::t("5 分钟后")).clicked() {
         actions.push(NoteAction::SetReminder(note_id.to_owned(), Some(now_sec() + 300)));

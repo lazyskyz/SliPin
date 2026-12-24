@@ -249,15 +249,21 @@ pub fn show(ui: &mut Ui, note: &mut Note, actions: &mut Vec<NoteAction>) {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         for c in row {
                             let selected = preset_selected && note.color == *c;
+                            // 浅色纸面配深灰字；选中态用「✓」标记，避免白字看不清或加黑框。
+                            let label = if selected {
+                                format!("✓ {}", c.label())
+                            } else {
+                                c.label().to_owned()
+                            };
                             let btn = egui::Button::new(
-                                RichText::new(c.label())
-                                    .color(if selected { Color32::WHITE } else { Color32::from_gray(35) })
+                                RichText::new(label)
+                                    .color(Color32::from_rgb(34, 34, 34))
                                     .strong(),
                             )
                             .fill(c.paper())
                             .min_size(egui::vec2(preset_w, 28.0))
                             .corner_radius(6.0)
-                            // 预设色块一律无边框：选中态仅靠文字反白区分，避免黄色块出现黑框。
+                            // 预设色块一律无边框：选中态靠「✓」区分。
                             .stroke(Stroke::NONE);
                             if ui
                                 .add(btn)

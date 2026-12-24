@@ -8,7 +8,7 @@ SliPin is a portable desktop sticky-note app for Windows 11 x64. Run the single 
 
 - On first launch, SliPin creates one yellow note automatically, horizontally centered and positioned 61.8% down from the top of the screen, with a default font size of 18.
 - **Click the note to start editing**; the caret moves to the end automatically. Moving the pointer away saves your changes and returns to an uncluttered note surface.
-- On hover or while editing, a top toolbar appears (last modified, delete, settings, lock, pin, hide content) along with a bottom formatting bar (H1/H2, bold, italic, font & size, color, checkbox, list, reminder, new page).
+- On hover or while editing, a top toolbar appears (last modified, delete, settings, always on top, pin to desktop, hide content, close) along with a bottom formatting bar (H1/H2, bold, italic, font & size, color, checkbox, list, reminder, new page).
 - Right-click a note at any time to open the full context menu. Even an empty note enters edit mode with a single click.
 
 ## 2. Working with notes
@@ -16,7 +16,7 @@ SliPin is a portable desktop sticky-note app for Windows 11 x64. Run the single 
 - **New note**: press the global hotkey `Ctrl+Alt+N` from any application, or choose **New Note** from the context or tray menu.
 - **Move and resize**: drag the blank strip at the top of the note to move it; drag any edge or corner to resize. Both gestures work in display and edit modes.
 - **Pages**: right-click **Pages** to create, switch, rename, or close pages. Each page stores its own Markdown content. The `+` button in the bottom bar is equivalent to **New Page**.
-- **Colors and styling**: right-click **Note Color** to choose from Yellow, Red, Green, and Blue. **Note Settings…** in the gear menu controls the font, font size, text color, paper color, opacity, width and height, and aspect-ratio lock, saved independently for each note.
+- **Colors and styling**: right-click **Note Color** to choose from Yellow `#FFF8C8`, Green `#DDF6D9`, Blue `#D9ECF8`, and Red `#FBE4E4`; body text defaults to deep gray `#222222`. **Note Settings…** in the gear menu controls the font, font size, text color, paper color, opacity, width and height, and aspect-ratio lock, saved independently for each note.
 - **Show or hide content**: the slashed-eye button or `Ctrl+/` hides the text while keeping the note on screen; edit the note to restore it.
 - **Reminders**: click the bell in the bottom bar or press `Ctrl+Shift+R` to set a 5-, 30-, or 60-minute reminder, or choose **Custom…** to pick any future date and time with the calendar and hour/minute controls. A popup appears when it is due; the context menu shows the time remaining and lets you dismiss it.
 - **Inline `@time` reminders (per item)**: add `@HH:MM` (today, or tomorrow if that time has already passed), `@MM-DD HH:MM`, or `@YYYY-MM-DD HH:MM` anywhere in a line—typically at the end, for example `- [ ] Send the report @18:30`. You can set multiple reminders per note and per page; when one is due, the popup shows that exact line. Checking the item off (`- [x]`) stops its reminder. The context menu displays the next inline reminder and the total count.
