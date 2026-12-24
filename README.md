@@ -187,7 +187,7 @@ objdump -p dist/SliPin.exe | grep "DLL Name"
 |---|---|
 | 编译 | `cargo build --release --target x86_64-pc-windows-gnu` 通过，零警告 |
 | 单元测试 | 79/79 通过（Markdown 重编号 / 旧布局迁移 / 快捷键与双击手势配置重绑定 / 固定键位忽略旧改绑 / 注册表自启回路 / 首次位置与字号 / 小键盘放大别名 / 内置双语说明完整性等） |
-| exe | 5,374,976 B，MD5 `184188c9b4ea680e3bed17545587de65`；`.rsrc` 内含 7 档尺寸图标（16..256）、`PerMonitorV2` manifest 与 `VERSIONINFO` 1.1.0；DLL 仅系统 DLL，无 VCRUNTIME/MSVCP |
+| exe | 5,374,464 B，MD5 `a1651d65220c81ccefce5365428153c9`；`.rsrc` 内含 7 档尺寸图标（16..256）、`PerMonitorV2` manifest 与 `VERSIONINFO` 1.1.0；DLL 仅系统 DLL，无 VCRUNTIME/MSVCP |
 | 内置使用说明与版本号 | 齿轮菜单「使用说明…」/ `User Guide…` 中英双语实机截图核对通过（滚动/表格/快捷键/换行正常）；`Cargo.toml` = 1.1.0 单一真源，exe 属性 FileVersion/ProductVersion 与「关于 SliPin」窗口均显示 1.1.0 |
 | 首次启动（仅 exe 无配置） | 自动新建 1 张便签，中心落在屏幕水平中点、垂直 0.618；默认字号 18（实测中心 `(960.5, 667.5)`，目标 `(960, 667.44)`）；空态提示「（空便签 · 单击编辑）」/ `(Empty note · Click to edit)` |
 | 文字缩放 | Ctrl+滚轮 / Ctrl+`=` / Ctrl+`+`（含小键盘 `+`） / Ctrl+`-`（含小键盘 `-`）每格 ±10%，Ctrl+`0`（含小键盘 `0`）恢复 100%，10%～500%；展示态/编辑态均实测通过，窗体尺寸全程不变 |

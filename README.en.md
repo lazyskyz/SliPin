@@ -195,7 +195,7 @@ Earlier approaches polled for minimized windows and restored them after the fact
 |---|---|
 | Release build | `cargo build --release --target x86_64-pc-windows-gnu` passes with zero warnings |
 | Unit tests | 79/79 passed (Markdown renumbering, legacy layout migration, shortcut and double-tap gesture rebinding, fixed-key defaults, registry autostart round-trip, first-run position and font size, numpad zoom aliases, embedded bilingual guide integrity, etc.) |
-| Executable | 5,374,976 B, MD5 `184188c9b4ea680e3bed17545587de65`; `.rsrc` contains 7 icon sizes (16..256), the `PerMonitorV2` manifest, and `VERSIONINFO` 1.1.0; imports only system DLLs, no VCRUNTIME/MSVCP |
+| Executable | 5,374,464 B, MD5 `a1651d65220c81ccefce5365428153c9`; `.rsrc` contains 7 icon sizes (16..256), the `PerMonitorV2` manifest, and `VERSIONINFO` 1.1.0; imports only system DLLs, no VCRUNTIME/MSVCP |
 | Embedded guide and version | Simplified Chinese and English **User Guide** verified on screen (scrolling, tables, shortcuts, wrapping); `Cargo.toml` = 1.1.0 as the single source of truth, matching both the executable's FileVersion/ProductVersion and the **About SliPin** dialog |
 | First run (executable only, no config) | Creates one note automatically, centered horizontally and at 61.8% vertically; default font size 18 (measured center `(960.5, 667.5)` vs. target `(960, 667.44)`); empty-state hint `(Empty note · Click to edit)` |
 | Text zoom | `Ctrl+wheel` / `Ctrl+=` / `Ctrl++` (including numpad `+`) / `Ctrl+-` (including numpad `-`) step ±10%, `Ctrl+0` (including numpad `0`) resets to 100%, range 10%–500%; verified in both display and edit modes with window dimensions unchanged |

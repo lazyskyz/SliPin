@@ -304,24 +304,9 @@ pub fn show(
 
     ui.separator();
 
-    if ui.button(labeled(ui, crate::i18n::t("显示全部便签"), "Ctrl+Shift+S")).clicked() {
-        actions.push(NoteAction::ShowAll);
-        ui.close();
-    }
-    if ui.button(labeled(ui, crate::i18n::t("全部隐藏"), "Ctrl+Shift+H")).clicked() {
-        actions.push(NoteAction::HideAll);
-        ui.close();
-    }
-
-    ui.separator();
-
-    // 开机自动启动只保留在系统托盘右键菜单，便签右键菜单不再重复。
+    // 「显示全部 / 全部隐藏 / 退出」统一由系统托盘菜单提供，便签右键菜单不再重复。
     if ui.button(labeled(ui, crate::i18n::t("删除此便签"), "Ctrl+Shift+Del")).clicked() {
         actions.push(NoteAction::Delete(id.clone()));
-        ui.close();
-    }
-    if ui.button(labeled(ui, crate::i18n::t("退出 SliPin"), "Ctrl+Q")).clicked() {
-        actions.push(NoteAction::Quit);
         ui.close();
     }
 }

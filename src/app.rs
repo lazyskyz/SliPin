@@ -1210,16 +1210,15 @@ impl eframe::App for StickyApp {
                                 gear_actions.push(NoteAction::OpenSettings(target_id.clone()));
                                 close = true;
                             }
-                            ui.separator();
                             if ui.button(crate::i18n::t("快捷键设置…")).clicked() {
                                 gear_actions.push(NoteAction::OpenShortcuts);
                                 close = true;
                             }
-                            ui.separator();
                             if ui.button(crate::i18n::t("语言")).clicked() {
                                 open_lang_at = Some([mx, my]);
                                 close = true;
                             }
+                            ui.separator();
                             if ui.button(crate::i18n::t("使用说明…")).clicked() {
                                 gear_actions.push(NoteAction::OpenHelp);
                                 close = true;
