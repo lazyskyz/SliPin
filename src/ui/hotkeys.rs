@@ -15,7 +15,7 @@ use crate::store::{default_binding, is_fixed_action, KeyBinding, KeyBindings, Pe
 use crate::ui::rich_edit::{self, StyleKind};
 use crate::ui::NoteAction;
 use egui::widgets::text_edit::TextEditState;
-use egui::{Context, Id, Key, Modifiers, Ui};
+use egui::{Context, Event, Id, Key, Modifiers, Ui};
 
 /// 键位配置在 egui Context 里的存放位置。app 启动时注入，改绑后原地更新；
 /// 放在 ctx data 而非逐视口传参，是因为 immediate viewport 之间共享同一个 ctx。
@@ -134,18 +134,63 @@ fn binding_modifiers(b: &KeyBinding) -> Modifiers {
     }
 }
 
-/// 数据驱动的按键命中：固定键位（编辑格式/记事本缩放）一律取默认绑定，
-/// 其余按动作 id 查当前改绑表，再判定。
-fn binding_hit(ctx: &Context, bindings: &KeyBindings, id: &str) -> bool {
-    let b = if is_fixed_action(id) {
+/// 取某动作实际生效的绑定：固定键位取默认，其余取当前改绑表。
+fn effective_binding(bindings: &KeyBindings, id: &str) -> Option<KeyBinding> {
+    if is_fixed_action(id) {
         default_binding(id)
     } else {
         bindings.bindings.get(id).cloned()
-    };
-    let Some(b) = b else { return false };
+    }
+}
+
+/// 数据驱动的按键命中：固定键位（编辑格式/记事本缩放）一律取默认绑定，
+/// 其余按动作 id 查当前改绑表，再判定。
+fn binding_hit(ctx: &Context, bindings: &KeyBindings, id: &str) -> bool {
+    let Some(b) = effective_binding(bindings, id) else { return false };
     let Some(key) = Key::from_name(&b.key) else { return false };
     let pattern = binding_modifiers(&b);
     ctx.input(|i| i.key_pressed(key) && i.modifiers.matches_exact(pattern))
+}
+
+/// 快捷键命中后消费对应输入事件，避免编辑区把 Alt+C 的 "c" 当成正文输入。
+/// Windows 下 Alt+字母仍会投递 `Event::Text`，仅过滤 `Event::Key` 不够。
+fn consume_binding(ctx: &Context, b: &KeyBinding) {
+    let Some(key) = Key::from_name(&b.key) else { return };
+    let pattern = binding_modifiers(&b);
+    let ch = single_ascii_char(&b.key);
+    ctx.input_mut(|i| {
+        let mods_match = i.modifiers.matches_exact(pattern);
+        i.events.retain(|e| match e {
+            Event::Key { key: k, pressed: true, modifiers, .. }
+                if *k == key && modifiers.matches_exact(pattern) => false,
+            Event::Text(t)
+                if pattern.alt && mods_match && ch.is_some()
+                    && t.chars().count() == 1
+                    && t.chars().next().is_some_and(|c| c.eq_ignore_ascii_case(&ch.unwrap())) => false,
+            _ => true,
+        });
+    });
+}
+
+fn single_ascii_char(name: &str) -> Option<char> {
+    let mut chars = name.chars();
+    let c = chars.next()?;
+    (chars.next().is_none() && c.is_ascii_alphanumeric()).then_some(c)
+}
+
+/// 判定快捷键命中并立即消费按键/字符事件。
+macro_rules! hit {
+    ($ctx:expr, $bindings:expr, $id:expr) => {{
+        let b = effective_binding(&$bindings, $id);
+        if binding_hit($ctx, &$bindings, $id) {
+            if let Some(b) = b {
+                consume_binding($ctx, &b);
+            }
+            true
+        } else {
+            false
+        }
+    }};
 }
 
 /// 精确匹配修饰键（供单元测试校验修饰键语义用）。
@@ -317,101 +362,101 @@ pub fn handle(ctx: &Context, note: &mut Note, actions: &mut Vec<NoteAction>) {
     let bindings = current_bindings(ctx);
 
     // ---- 文件 / 便签级 ----
-    if binding_hit(ctx, &bindings, "new") {
+    if hit!(ctx, bindings, "new") {
         actions.push(NoteAction::New);
     }
     // "edit" 只负责「进入编辑」；编辑态里按它不做任何事，
     // 退出编辑交给 "finish_edit" 或 Esc，避免误触把正在写的内容收起来。
-    if binding_hit(ctx, &bindings, "edit") && !editing {
+    if hit!(ctx, bindings, "edit") && !editing {
         actions.push(NoteAction::Edit(id.clone()));
     }
-    if binding_hit(ctx, &bindings, "finish_edit") && editing {
+    if hit!(ctx, bindings, "finish_edit") && editing {
         actions.push(NoteAction::FinishEdit(id.clone()));
     }
-    if binding_hit(ctx, &bindings, "hide") {
+    if hit!(ctx, bindings, "hide") {
         actions.push(NoteAction::Hide(id.clone()));
     }
-    if binding_hit(ctx, &bindings, "show_all") {
+    if hit!(ctx, bindings, "show_all") {
         actions.push(NoteAction::ShowAll);
     }
-    if binding_hit(ctx, &bindings, "hide_all") {
+    if hit!(ctx, bindings, "hide_all") {
         actions.push(NoteAction::HideAll);
     }
-    if binding_hit(ctx, &bindings, "delete") {
+    if hit!(ctx, bindings, "delete") {
         actions.push(NoteAction::Delete(id.clone()));
     }
-    if binding_hit(ctx, &bindings, "quit") {
+    if hit!(ctx, bindings, "quit") {
         actions.push(NoteAction::Quit);
     }
 
     // ---- 便签状态 ----
-    if binding_hit(ctx, &bindings, "toggle_content") {
+    if hit!(ctx, bindings, "toggle_content") {
         actions.push(NoteAction::ToggleContentVisible(id.clone()));
     }
-    if binding_hit(ctx, &bindings, "lock") {
+    if hit!(ctx, bindings, "lock") {
         actions.push(NoteAction::SetLocked(id.clone(), !note.locked));
     }
-    if binding_hit(ctx, &bindings, "topmost") {
+    if hit!(ctx, bindings, "topmost") {
         actions.push(NoteAction::SetTopmost(id.clone(), !note.topmost));
     }
-    if binding_hit(ctx, &bindings, "color") {
+    if hit!(ctx, bindings, "color") {
         let all = NoteColor::all();
         let cur = all.iter().position(|c| *c == note.color).unwrap_or(0);
         actions.push(NoteAction::SetColor(id.clone(), all[(cur + 1) % all.len()]));
     }
 
     // ---- 提醒 / 工具 ----
-    if binding_hit(ctx, &bindings, "finder") {
+    if hit!(ctx, bindings, "finder") {
         actions.push(NoteAction::OpenFinder);
     }
-    if binding_hit(ctx, &bindings, "font_scale_up") || font_zoom_up_alias(ctx) {
+    if hit!(ctx, bindings, "font_scale_up") || font_zoom_up_alias(ctx) {
         actions.push(NoteAction::FontZoom(1));
     }
-    if binding_hit(ctx, &bindings, "font_scale_dn") {
+    if hit!(ctx, bindings, "font_scale_dn") {
         actions.push(NoteAction::FontZoom(-1));
     }
-    if binding_hit(ctx, &bindings, "font_scale_reset") {
+    if hit!(ctx, bindings, "font_scale_reset") {
         actions.push(NoteAction::FontZoomReset);
     }
-    if binding_hit(ctx, &bindings, "reminder") {
+    if hit!(ctx, bindings, "reminder") {
         request(ctx, note, Dialog::Reminder);
     }
 
     // ---- 文本格式（仅编辑态）----
     if editing {
-        if binding_hit(ctx, &bindings, "bold") {
+        if hit!(ctx, bindings, "bold") {
             toggle_style(ctx, note, actions, StyleKind::Bold);
         }
-        if binding_hit(ctx, &bindings, "italic") {
+        if hit!(ctx, bindings, "italic") {
             toggle_style(ctx, note, actions, StyleKind::Italic);
         }
-        if binding_hit(ctx, &bindings, "strike") {
+        if hit!(ctx, bindings, "strike") {
             toggle_style(ctx, note, actions, StyleKind::Strike);
         }
-        if binding_hit(ctx, &bindings, "heading1") {
+        if hit!(ctx, bindings, "heading1") {
             set_heading(ctx, note, actions, 1);
         }
-        if binding_hit(ctx, &bindings, "heading2") {
+        if hit!(ctx, bindings, "heading2") {
             set_heading(ctx, note, actions, 2);
         }
-        if binding_hit(ctx, &bindings, "heading0") {
+        if hit!(ctx, bindings, "heading0") {
             set_heading(ctx, note, actions, 0);
         }
-        if binding_hit(ctx, &bindings, "clear_format") {
+        if hit!(ctx, bindings, "clear_format") {
             let (a, b) = editor_range(ctx, note);
             if let Some(rich) = note.edit_rich.as_mut() {
                 rich_edit::clear_format(rich, a, b);
             }
             commit_rich(note, actions);
         }
-        if binding_hit(ctx, &bindings, "task_list") {
+        if hit!(ctx, bindings, "task_list") {
             let (a, b) = editor_range(ctx, note);
             if let Some(rich) = note.edit_rich.as_mut() {
                 let _ = rich_edit::set_list_marker(rich, a, b, "- [ ] ");
             }
             commit_rich(note, actions);
         }
-        if binding_hit(ctx, &bindings, "bullet") {
+        if hit!(ctx, bindings, "bullet") {
             // 与底部「项目符号」按钮同源：作用于选区所在行并写回 edit_rich，
             // 直接改 note.text 会被编辑态富文本缓冲覆盖而丢失。
             let (a, b) = editor_range(ctx, note);
@@ -420,10 +465,10 @@ pub fn handle(ctx: &Context, note: &mut Note, actions: &mut Vec<NoteAction>) {
             }
             commit_rich(note, actions);
         }
-        if binding_hit(ctx, &bindings, "font_dialog") {
+        if hit!(ctx, bindings, "font_dialog") {
             request(ctx, note, Dialog::Font);
         }
-        if binding_hit(ctx, &bindings, "link") {
+        if hit!(ctx, bindings, "link") {
             request(ctx, note, Dialog::Link);
         }
     }
@@ -753,6 +798,43 @@ mod tests {
             Modifiers::CTRL | Modifiers::SHIFT,
             Modifiers::ALT
         ));
+    }
+
+    #[test]
+    fn alt_color_hotkey_consumes_typed_char() {
+        // Alt+C 换色时 Windows 仍投递 Event::Text("c")，必须消费掉，避免输入正文。
+        let ctx = Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        let mods = Modifiers { alt: true, ..Default::default() };
+        let mut input = RawInput::default();
+        input.focused = true;
+        input.events.push(Event::ModifiersChanged(mods));
+        input.events.push(Event::Key {
+            key: Key::C,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: mods,
+        });
+        input.events.push(Event::Text("c".to_owned()));
+        use egui::RawInput;
+        let b = effective_binding(&KeyBindings::default(), "color").unwrap();
+        let mut hit = false;
+        let mut full = ctx.run_pass(input, |ctx| {
+            hit = hit!(ctx, KeyBindings::default(), "color");
+            if hit {
+                consume_binding(ctx, &b);
+            }
+            let remaining: Vec<String> = ctx.input(|i| {
+                i.events.iter().filter_map(|e| match e {
+                    Event::Text(t) => Some(t.clone()),
+                    _ => None,
+                }).collect()
+            });
+            assert!(remaining.is_empty(), "Alt+C 不应把 c 输入正文");
+        });
+        full.textures_delta.clear();
+        assert!(hit);
     }
 
     #[test]
