@@ -192,8 +192,8 @@ pub struct Tab {
     /// Markdown 正文：存 `notes/<id>_tN.md`，不进 index.yaml。
     #[serde(skip)]
     pub text: String,
-    /// 提醒时间（Unix 秒）；到期时托盘气泡提示。
-    #[serde(default)]
+    /// 旧版页面级提醒（Unix 秒）：仅用于 load 时迁移为行内 `@时间`，不再写入存档。
+    #[serde(default, skip_serializing)]
     pub reminder: Option<u64>,
 }
 

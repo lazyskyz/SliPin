@@ -603,17 +603,27 @@ impl StickyApp {
                     }
                     self.mark_dirty();
                 }
-                // ---- 提醒 ----
-                NoteAction::SetReminder(id, when) => {
+                // ---- 行内提醒：统一写入光标所在行的 `@时间` ----
+                NoteAction::SetLineReminder(id, line, when) => {
+                    let now = note::now_sec();
+                    let marker = when.map(|due| crate::reminder::format_due_marker(due, now));
                     if let Some(n) = self.note_mut(&id) {
-                        n.tab_mut().reminder = when;
-                        n.touch();
-                        self.fired_reminders.retain(|(nid, _, _, _)| nid != &id);
+                        let new_text = crate::reminder::apply_line_marker(
+                            &n.tab().text, line, marker.as_deref(), now,
+                        );
+                        if new_text != n.tab().text {
+                            *n.text_mut() = new_text;
+                            n.edit_rich = None;
+                            n.touch();
+                            self.mark_dirty();
+                        }
                     }
-                    self.mark_dirty();
+                    self.fired_reminders.retain(|(nid, _, _, l)| !(nid == &id && *l == line));
                 }
-                NoteAction::OpenCustomReminder(id) => {
-                    self.custom_reminder = Some(crate::ui::reminder_view::CustomReminderState::new(id));
+                NoteAction::OpenCustomReminder(id, line) => {
+                    self.custom_reminder = Some(
+                        crate::ui::reminder_view::CustomReminderState::new(id, line),
+                    );
                 }
                 // ---- 编辑辅助 ----
                 NoteAction::FontZoom(steps) => {
@@ -939,19 +949,10 @@ impl eframe::App for StickyApp {
             }
         }
 
-        // 5) 提醒检查：页面级提醒 + 行内 @时间 提醒，各到期弹一次。
+        // 5) 提醒检查：统一由行内 `@时间` 触发，到期弹一次托盘通知。
         let current = note::now_sec();
         for n in &self.notes {
             for (ti, tab) in n.tabs.iter().enumerate() {
-                if let Some(due) = tab.reminder {
-                    let key = (n.id.clone(), ti, due, usize::MAX);
-                    if current >= due && !self.fired_reminders.contains(&key) {
-                        self.fired_reminders.insert(key);
-                        let title = crate::i18n::fmt("便签提醒：{}", &[&tab.title]);
-                        let body = n.summary();
-                        win32::show_tray_notification(&title, &body);
-                    }
-                }
                 for item in crate::reminder::parse_inline_reminders(&tab.text, current) {
                     if current >= item.due {
                         let key = (n.id.clone(), ti, item.due, item.line);

@@ -841,6 +841,14 @@ fn range_from_snapshot(
     (c, c)
 }
 
+/// 由 plain 字符索引换算出所在正文行号（0 起）。
+/// 富文本编码逐行保真、不改变行数，所以该行号可直接用于 `tab.text` 的行操作。
+pub fn cursor_line(note: &Note, char_idx: usize) -> usize {
+    let plain = note.edit_rich.as_ref().map(|r| r.plain.as_str()).unwrap_or("");
+    let src = if plain.is_empty() { note.tab().text.as_str() } else { plain };
+    src.chars().take(char_idx).filter(|&c| c == '\n').count()
+}
+
 /// 列表格式改完文本后，把选区恢复到受影响的行。
 /// 记事本会保留整段选中，这样连续点「项目符号 / 编号 / 任务」时每次都作用于同一批行；
 /// 否则点开菜单会让 TextEdit 失焦、选区折叠，只剩下第一行被改。
@@ -1268,9 +1276,9 @@ pub fn format_bar(
                     if fmt_button(ui, RichText::new("+"), bar_chip, crate::i18n::t("新建便签"), false).clicked() {
                         actions.push(NoteAction::New);
                     }
-                    let note_id = id.clone();
+                    let line = cursor_line(note, sel_a);
                     bar_icon_menu_button(ui, Icon::Bell, bar_chip, bar_ink, crate::i18n::t("提醒"), |ui| {
-                        if reminder_picker_contents(ui, note_id.as_str(), actions)
+                        if reminder_picker_contents(ui, note, line, actions)
                             != crate::ui::editor_view::ReminderPick::None
                         {
                             ui.close();
@@ -1388,30 +1396,37 @@ pub enum ReminderPick {
     Custom,
 }
 
-/// 提醒选项的公共渲染：底栏铃铛菜单与快捷键对话框（Ctrl+Shift+R）共用。
-/// 点击任一项即 push SetReminder 或 OpenCustomReminder，调用方据此关闭菜单/弹窗。
-pub fn reminder_picker_contents(ui: &mut Ui, note_id: &str, actions: &mut Vec<NoteAction>) -> ReminderPick {
+/// 行内提醒的快捷写入菜单：底栏铃铛与快捷键对话框（Ctrl+Shift+R）共用。
+/// 所有选项都作用于光标所在行，写入或替换该行的 `@时间`；点已有提醒行可清除。
+pub fn reminder_picker_contents(
+    ui: &mut Ui,
+    note: &Note,
+    line: usize,
+    actions: &mut Vec<NoteAction>,
+) -> ReminderPick {
+    let id = note.id.clone();
+    let now = now_sec();
     let mut picked = ReminderPick::None;
-    if ui.button(crate::i18n::t("5 分钟后")).clicked() {
-        actions.push(NoteAction::SetReminder(note_id.to_owned(), Some(now_sec() + 300)));
-        picked = ReminderPick::Chosen;
+    if let Some(m) = crate::reminder::line_reminder(&note.tab().text, line, now) {
+        let label = crate::i18n::fmt(
+            "本行提醒：{}",
+            &[&crate::reminder::format_remaining(m.due)],
+        );
+        if ui.button(label).on_hover_text(crate::i18n::t("点击清除")).clicked() {
+            actions.push(NoteAction::SetLineReminder(id.clone(), line, None));
+            picked = ReminderPick::Chosen;
+        }
+        ui.separator();
     }
-    if ui.button(crate::i18n::t("30 分钟后")).clicked() {
-        actions.push(NoteAction::SetReminder(note_id.to_owned(), Some(now_sec() + 1800)));
-        picked = ReminderPick::Chosen;
-    }
-    if ui.button(crate::i18n::t("1 小时后")).clicked() {
-        actions.push(NoteAction::SetReminder(note_id.to_owned(), Some(now_sec() + 3600)));
-        picked = ReminderPick::Chosen;
+    for (secs, key) in [(300u64, "5 分钟后"), (1800, "30 分钟后"), (3600, "1 小时后")] {
+        if ui.button(crate::i18n::t(key)).clicked() {
+            actions.push(NoteAction::SetLineReminder(id.clone(), line, Some(now + secs)));
+            picked = ReminderPick::Chosen;
+        }
     }
     if ui.button(crate::i18n::t("自定义…")).clicked() {
-        actions.push(NoteAction::OpenCustomReminder(note_id.to_owned()));
+        actions.push(NoteAction::OpenCustomReminder(id, line));
         picked = ReminderPick::Custom;
-    }
-    ui.separator();
-    if ui.button(crate::i18n::t("清除提醒")).clicked() {
-        actions.push(NoteAction::SetReminder(note_id.to_owned(), None));
-        picked = ReminderPick::Chosen;
     }
     picked
 }

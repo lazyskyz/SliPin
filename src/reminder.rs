@@ -6,6 +6,8 @@
 //! - `@YYYY-MM-DD HH:MM` —— 指定日期时间
 //!
 //! 跳过代码围栏与已勾选的待办行（`- [x]`），勾选完成即自动不再提醒。
+//! 铃铛 / `Ctrl+Shift+R` 的快捷时间与自定义日期时间也统一写入光标所在行的 `@时间`，
+//! 与手写标记共用同一套解析与触发逻辑，不再有并行的页面级提醒。
 
 /// 一条行内提醒。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,6 +17,14 @@ pub struct InlineReminder {
     /// 去掉 `@时间` 标记后的该行正文，用于到期弹窗。
     pub text: String,
     /// 到期时刻（Unix 秒，本地时区）。
+    pub due: u64,
+}
+
+/// 某一行上已有的时间标记（字节偏移，相对该行不含换行的正文）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineMarker {
+    pub start: usize,
+    pub end: usize,
     pub due: u64,
 }
 
@@ -108,6 +118,44 @@ fn is_boundary(b: Option<u8>) -> bool {
     })
 }
 
+/// 在单行内找第一个合法 `@时间` 标记。
+fn first_stamp_in_line(line: &str, now: u64) -> Option<LineMarker> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'@' {
+            i += 1;
+            continue;
+        }
+        let prev = if i == 0 { None } else { Some(bytes[i - 1]) };
+        let prev_ok = prev.is_none_or(|b| {
+            !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@'))
+        });
+        let after = i + 1;
+        let found = if prev_ok {
+            parse_stamp(bytes, after).and_then(|(len, stamp)| {
+                if is_boundary(bytes.get(after + len).copied()) {
+                    stamp_due(stamp, now).map(|due| (len, due))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        if let Some((len, due)) = found {
+            return Some(LineMarker { start: i, end: after + len, due });
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_done_task(line: &str) -> bool {
+    let low = line.trim_start().to_ascii_lowercase();
+    low.starts_with("- [x]") || low.starts_with("* [x]") || low.starts_with("+ [x]")
+}
+
 /// 解析正文中的行内提醒；`now` 为当前 Unix 秒，用于判断 `@HH:MM` 是今天还是明天。
 pub fn parse_inline_reminders(text: &str, now: u64) -> Vec<InlineReminder> {
     let mut out = Vec::new();
@@ -118,50 +166,135 @@ pub fn parse_inline_reminders(text: &str, now: u64) -> Vec<InlineReminder> {
             in_fence = !in_fence;
             continue;
         }
-        if in_fence {
+        if in_fence || is_done_task(line) {
             continue;
         }
-        let low = trimmed.to_ascii_lowercase();
-        if low.starts_with("- [x]") || low.starts_with("* [x]") || low.starts_with("+ [x]") {
-            continue;
-        }
-        let bytes = line.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] != b'@' {
-                i += 1;
-                continue;
+        if let Some(m) = first_stamp_in_line(line, now) {
+            let mut clean = String::with_capacity(line.len());
+            clean.push_str(&line[..m.start]);
+            clean.push_str(&line[m.end..]);
+            let text = clean.trim().to_owned();
+            if !text.is_empty() {
+                out.push(InlineReminder { line: line_idx, text, due: m.due });
             }
-            let prev = if i == 0 { None } else { Some(bytes[i - 1]) };
-            let prev_ok = prev.is_none_or(|b| {
-                !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@'))
-            });
-            let after = i + 1;
-            let found = if prev_ok {
-                parse_stamp(bytes, after).and_then(|(len, stamp)| {
-                    if is_boundary(bytes.get(after + len).copied()) {
-                        stamp_due(stamp, now).map(|due| (len, due))
-                    } else {
-                        None
-                    }
-                })
-            } else {
-                None
-            };
-            if let Some((len, due)) = found {
-                let mut clean = String::with_capacity(line.len());
-                clean.push_str(&line[..i]);
-                clean.push_str(&line[after + len..]);
-                let text = clean.trim().to_owned();
-                if !text.is_empty() {
-                    out.push(InlineReminder { line: line_idx, text, due });
-                }
-                break; // 一行只取首个时间标记，避免同一条重复提醒
-            }
-            i += 1;
         }
     }
     out
+}
+
+/// 按行号取行在 `text` 中的字节区间 `[start, end)`（含行尾换行）。
+fn line_byte_range(text: &str, line: usize) -> Option<(usize, usize)> {
+    let mut start = 0;
+    for (idx, part) in text.split_inclusive('\n').enumerate() {
+        if idx == line {
+            return Some((start, start + part.len()));
+        }
+        start += part.len();
+    }
+    None
+}
+
+fn strip_eol(s: &str) -> (&str, &str) {
+    if let Some(rest) = s.strip_suffix("\r\n") {
+        (rest, "\r\n")
+    } else if let Some(rest) = s.strip_suffix('\n') {
+        (rest, "\n")
+    } else {
+        (s, "")
+    }
+}
+
+/// 查询指定行已有的行内提醒标记。
+pub fn line_reminder(text: &str, line: usize, now: u64) -> Option<LineMarker> {
+    let (start, end) = line_byte_range(text, line)?;
+    let (content, _) = strip_eol(&text[start..end]);
+    if is_done_task(content) {
+        return None;
+    }
+    first_stamp_in_line(content, now)
+}
+
+fn local_ymd_hm(unix_sec: u64) -> (i32, u32, u32, u32, u32) {
+    let s = crate::platform::win32::format_local_datetime(unix_sec);
+    let nums: Vec<i32> = s
+        .split(|c: char| c == '/' || c == ' ' || c == ':')
+        .filter_map(|p| p.parse().ok())
+        .collect();
+    if nums.len() == 5 {
+        (nums[0], nums[1] as u32, nums[2] as u32, nums[3] as u32, nums[4] as u32)
+    } else {
+        let (y, mo, d, h, m) = crate::platform::win32::local_now_parts();
+        (y, mo, d, h, m)
+    }
+}
+
+/// 把提醒时间格式化成「X 分钟后 / X 小时后 / 提醒已到期」。
+pub fn format_remaining(when: u64) -> String {
+    let now = crate::note::now_sec();
+    if when <= now {
+        crate::i18n::t("提醒已到期").to_owned()
+    } else {
+        let secs = when - now;
+        if secs < 3600 {
+            crate::i18n::fmt("{} 分钟后", &[&((secs + 59) / 60)])
+        } else {
+            crate::i18n::fmt("{} 小时后", &[&((secs + 1799) / 3600)])
+        }
+    }
+}
+
+/// 把到期时刻格式化为最短无歧义的 `@时间` 标记：
+/// 今天 `@HH:MM`，今年其他日 `@MM-DD HH:MM`，跨年 `@YYYY-MM-DD HH:MM`。
+pub fn format_due_marker(due: u64, now: u64) -> String {
+    let (dy, dm, dd, dh, dmin) = local_ymd_hm(due);
+    let (ny, nm, nd, _, _) = local_ymd_hm(now);
+    if (dy, dm, dd) == (ny, nm, nd) {
+        format!("@{dh:02}:{dmin:02}")
+    } else if dy == ny {
+        format!("@{dm:02}-{dd:02} {dh:02}:{dmin:02}")
+    } else {
+        format!("@{dy:04}-{dm:02}-{dd:02} {dh:02}:{dmin:02}")
+    }
+}
+
+/// 在指定行写入或清除 `@时间` 标记；写入时自动替换该行原有标记，其余行不变。
+pub fn apply_line_marker(text: &str, line: usize, marker: Option<&str>, now: u64) -> String {
+    let Some((start, end)) = line_byte_range(text, line) else {
+        return text.to_owned();
+    };
+    let (content, eol) = strip_eol(&text[start..end]);
+    let mut clean = if let Some(m) = first_stamp_in_line(content, now) {
+        let mut s = String::with_capacity(content.len());
+        s.push_str(&content[..m.start]);
+        s.push_str(&content[m.end..]);
+        s.trim_end().to_owned()
+    } else {
+        content.trim_end().to_owned()
+    };
+    if let Some(marker) = marker {
+        if !clean.is_empty() {
+            clean.push(' ');
+        }
+        clean.push_str(marker);
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    out.push_str(&text[..start]);
+    out.push_str(&clean);
+    out.push_str(eol);
+    out.push_str(&text[end..]);
+    out
+}
+
+/// 旧版页面级提醒迁移：在正文末尾追加一条待办行承载原到期时刻。
+pub fn append_migration_line(text: &str, marker: &str) -> String {
+    let line = format!("- [ ] 提醒 {marker}");
+    if text.trim().is_empty() {
+        line
+    } else if text.ends_with('\n') {
+        format!("{text}{line}")
+    } else {
+        format!("{text}\n{line}")
+    }
 }
 
 #[cfg(test)]
@@ -234,5 +367,37 @@ mod tests {
         let got = parse_inline_reminders("A @25:99\nB @20:30\nC @13-40 09:00", now);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].text, "B");
+    }
+
+    #[test]
+    fn format_due_marker_uses_shortest_unambiguous_form() {
+        let now = crate::platform::win32::local_datetime_to_unix(2026, 12, 24, 10, 0).unwrap();
+        let today = crate::platform::win32::local_datetime_to_unix(2026, 12, 24, 18, 30).unwrap();
+        let tomorrow = crate::platform::win32::local_datetime_to_unix(2026, 12, 25, 9, 0).unwrap();
+        let next_year = crate::platform::win32::local_datetime_to_unix(2027, 1, 5, 14, 0).unwrap();
+        assert_eq!(format_due_marker(today, now), "@18:30");
+        assert_eq!(format_due_marker(tomorrow, now), "@12-25 09:00");
+        assert_eq!(format_due_marker(next_year, now), "@2027-01-05 14:00");
+    }
+
+    #[test]
+    fn apply_line_marker_inserts_replaces_and_clears() {
+        let now = crate::platform::win32::local_datetime_to_unix(2026, 12, 24, 10, 0).unwrap();
+        let due = crate::platform::win32::local_datetime_to_unix(2026, 12, 24, 18, 30).unwrap();
+        let src = "第一行\n交报表\n第三行\n";
+        let set = apply_line_marker(src, 1, Some("@18:30"), now);
+        assert_eq!(set, "第一行\n交报表 @18:30\n第三行\n");
+        assert_eq!(line_reminder(&set, 1, now).unwrap().due, due);
+        let replaced = apply_line_marker(&set, 1, Some("@12-25 09:00"), now);
+        assert_eq!(replaced, "第一行\n交报表 @12-25 09:00\n第三行\n");
+        let cleared = apply_line_marker(&replaced, 1, None, now);
+        assert_eq!(cleared, src);
+    }
+
+    #[test]
+    fn migration_line_keeps_existing_content() {
+        assert_eq!(append_migration_line("", "@18:30"), "- [ ] 提醒 @18:30");
+        assert_eq!(append_migration_line("已记", "@18:30"), "已记\n- [ ] 提醒 @18:30");
+        assert_eq!(append_migration_line("已记\n", "@18:30"), "已记\n- [ ] 提醒 @18:30");
     }
 }

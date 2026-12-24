@@ -33,7 +33,7 @@ Current version: **1.1.0**. The version in `Cargo.toml` is the single source of 
 | 15 | Debounced autosave | Changes are written to disk 700 ms after the last edit; position, size, color, text, and pinned state are restored on restart |
 | 16 | **Multiple pages** | A single note can hold multiple pages, each with its own Markdown body. Page switching, creation, renaming, and closing live in the context menu's **Pages** submenu; `+` in the bottom bar is identical to **New Page** |
 | 17 | **Checklists** | The bottom ☑ button inserts `- [ ]`; display mode renders ☐/☑ and strikes through completed items |
-| 18 | **Reminders (page-level and per-line)** | The bottom 🔔 button or `Ctrl+Shift+R` sets 5-, 30-, or 60-minute reminders, or **Custom…** for any future date and time (calendar + hour/minute controls). Inline `@HH:MM` / `@MM-DD HH:MM` / `@YYYY-MM-DD HH:MM` markers in the note body (e.g. `- [ ] Send the report @18:30`) create independent per-line reminders whose popup shows the exact line; checking the item off (`- [x]`) stops it. The context menu shows the page reminder countdown plus the next inline reminder and total count. |
+| 18 | **Unified inline reminders (per line)** | With the caret on a line, click the bottom 🔔 button or press `Ctrl+Shift+R` and choose **In 5 minutes / In 30 minutes / In 1 hour** or **Custom…** (calendar + hour/minute controls) to append an `@time` marker to that line. You can also type `@HH:MM` / `@MM-DD HH:MM` / `@YYYY-MM-DD HH:MM` directly (e.g. `- [ ] Send the report @18:30`). Each line reminds independently and the popup shows that exact line; checking it off (`- [x]`) or removing the marker cancels it. The menu's top row shows the current line's remaining time, and the context menu shows the next reminder and total count. Legacy page-level reminders are migrated to inline to-do lines automatically. |
 | 19 | **Note search** | Opened from the Note Settings panel; searches titles and bodies across all notes and all pages |
 | 20 | **Text zoom (Windows Notepad rules)** | In both display and edit modes: `Ctrl+wheel` steps ±10% per notch; `Ctrl+=` / `Ctrl+Numpad +` zooms in, `Ctrl+-` / `Ctrl+Numpad -` zooms out, `Ctrl+0` / `Ctrl+Numpad 0` resets to 100%. Range 10%–500%. Only on-screen text is scaled—the window size and saved font size are untouched |
 | 21 | **Ctrl+Alt+N to create** | Global hotkey that creates a note from any application |
@@ -102,7 +102,7 @@ SliPin/
 │   ├── main.rs              # Single instance, storage, tray, eframe bootstrap
 │   ├── app.rs               # eframe::App: viewport scheduling, tray commands, guards, autosave
 │   ├── note.rs              # Note / NoteColor / Mode
-│   ├── reminder.rs          # Inline @time marker parsing and per-line due-time calculation
+│   ├── reminder.rs          # Inline @time parsing, caret-line marker writing and per-line due-time calculation
 │   ├── store.rs             # slipin.yaml + slips/*.md, legacy migration, list renumbering, unit tests
 │   ├── scene.rs             # Workspace snapshots
 │   ├── i18n.rs              # Simplified Chinese / English UI strings
@@ -196,8 +196,8 @@ Earlier approaches polled for minimized windows and restored them after the fact
 | Check | Result |
 |---|---|
 | Release build | `cargo build --release --target x86_64-pc-windows-gnu` passes with zero warnings |
-| Unit tests | 89/89 passed (Markdown renumbering, legacy layout migration, shortcut and double-tap gesture rebinding, fixed-key defaults, registry autostart round-trip, first-run position and font size, numpad zoom aliases, embedded bilingual guide integrity, inline `@time` parsing and day rollover, custom date-time conversion and picker rendering, etc.) |
-| Executable | 5,392,896 B, MD5 `c60e59eaf5b35a66e1a01d8d630c6da7`; `.rsrc` contains 7 icon sizes (16..256), the `PerMonitorV2` manifest, and `VERSIONINFO` 1.1.0; imports only system DLLs, no VCRUNTIME/MSVCP |
+| Unit tests | 93/93 passed (Markdown renumbering, legacy layout migration, shortcut and double-tap gesture rebinding, fixed-key defaults, registry autostart round-trip, first-run position and font size, numpad zoom aliases, embedded bilingual guide integrity, inline `@time` parsing and day rollover, custom date-time conversion and picker rendering, etc.) |
+| Executable | 5,392,896 B, MD5 `a7fed5190ba9fa37fa2885e56e11252c`; `.rsrc` contains 7 icon sizes (16..256), the `PerMonitorV2` manifest, and `VERSIONINFO` 1.1.0; imports only system DLLs, no VCRUNTIME/MSVCP |
 | Embedded guide and version | Simplified Chinese and English **User Guide** verified on screen (scrolling, tables, shortcuts, wrapping); `Cargo.toml` = 1.1.0 as the single source of truth, matching both the executable's FileVersion/ProductVersion and the **About SliPin** dialog |
 | First run (executable only, no config) | Creates one note automatically, centered horizontally and at 61.8% vertically; default font size 18 (measured center `(960.5, 667.5)` vs. target `(960, 667.44)`); empty-state hint `(Empty note · Click to edit)` |
 | Text zoom | `Ctrl+wheel` / `Ctrl+=` / `Ctrl++` (including numpad `+`) / `Ctrl+-` (including numpad `-`) step ±10%, `Ctrl+0` (including numpad `0`) resets to 100%, range 10%–500%; verified in both display and edit modes with window dimensions unchanged |

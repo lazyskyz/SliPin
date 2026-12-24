@@ -18,21 +18,6 @@ fn rename_state_id() -> Id {
     Id::unique("slipin_menu_rename")
 }
 
-/// 把提醒时间格式化成「X 分钟后 / X 小时后 / 已到期」。
-fn reminder_label(when: u64) -> String {
-    let now = now_sec();
-    if when <= now {
-        crate::i18n::t("提醒已到期").to_owned()
-    } else {
-        let secs = when - now;
-        if secs < 3600 {
-            crate::i18n::fmt("{} 分钟后", &[&((secs + 59) / 60)])
-        } else {
-            crate::i18n::fmt("{} 小时后", &[&((secs + 1799) / 3600)])
-        }
-    }
-}
-
 /// 右列提示按此宽度对齐：视口宽 340 - 左右内边距 16 - item_spacing 8 - 余量 4。
 const MENU_CONTENT_W: f32 = 312.0;
 /// 二级子菜单统一宽度，使矢量勾右列对齐。
@@ -42,7 +27,7 @@ fn text_width(ui: &Ui, s: &str, font: &egui::FontId) -> f32 {
     ui.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::WHITE).size().x)
 }
 
-/// 菜单项文字 + 右对齐弱色提示（12px）。提示既用于快捷键，也用于「点击取消」等说明，
+/// 菜单项文字 + 右对齐弱色提示（12px）。提示既用于快捷键，也用于「点击清除」等说明，
 /// 一律收进同一条右列，不随主文字长短漂移。
 fn labeled(ui: &Ui, text: &str, key: &str) -> egui::WidgetText {
     let mut job = egui::text::LayoutJob::default();
@@ -206,14 +191,6 @@ pub fn show(
         ctx.request_repaint();
     }
 
-    // 提醒状态可见：设了提醒才能看到剩余时间，点一下取消。
-    if let Some(when) = note.tab().reminder {
-        let text = crate::i18n::fmt("⏰ 提醒：{}", &[&reminder_label(when)]);
-        if ui.button(labeled(ui, &text, crate::i18n::t("点击取消"))).clicked() {
-            actions.push(NoteAction::SetReminder(id.clone(), None));
-            ui.close();
-        }
-    }
     // 行内 @时间 提醒：显示最近一条与总数，标记直接在正文里编辑。
     let inline = crate::reminder::parse_inline_reminders(&note.tab().text, now_sec());
     if !inline.is_empty() {
@@ -221,7 +198,10 @@ pub fn show(
         if let Some(next) = upcoming {
             ui.label(RichText::new(crate::i18n::fmt(
                 "行内提醒：{} · 共 {} 条",
-                &[&reminder_label(next.due), &inline.len()],
+                &[
+                    &crate::reminder::format_remaining(next.due),
+                    &inline.len(),
+                ],
             )).small().weak());
         }
     }

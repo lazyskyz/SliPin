@@ -90,11 +90,11 @@ pub enum NoteAction {
     AddTab(String),
     /// 关闭标签页（至少保留一张）。
     CloseTab(String, usize),
-    // ---- 提醒 ----
-    /// 设置当前标签页提醒（Unix 秒；None 表示清除）。
-    SetReminder(String, Option<u64>),
-    /// 打开自定义日期时间提醒选择器（目标便签 id）。
-    OpenCustomReminder(String),
+    // ---- 行内提醒 ----
+    /// 在指定正文行写入或清除 `@时间`（Unix 秒；None 表示清除该行）。
+    SetLineReminder(String, usize, Option<u64>),
+    /// 打开自定义日期时间选择器（目标便签 id、行号）。
+    OpenCustomReminder(String, usize),
     // ---- 编辑辅助 ----
     /// 字体缩放步数（每步 10%，Windows 记事本规则：Ctrl+滚轮 / Ctrl+±）。
     FontZoom(i32),

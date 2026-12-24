@@ -8,6 +8,8 @@ use egui::{RichText, Ui};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CustomReminderState {
     pub owner: String,
+    /// 目标正文行号（0 起），确定后写入该行的 `@时间`。
+    pub line: usize,
     pub year: i32,
     pub month: u32,
     pub day: u32,
@@ -17,7 +19,7 @@ pub struct CustomReminderState {
 
 impl CustomReminderState {
     /// 默认选中当前本地日期 + 1 小时（取整到整分），方便直接微调。
-    pub fn new(owner: String) -> Self {
+    pub fn new(owner: String, line: usize) -> Self {
         let (y, m, d, h, min) = crate::platform::win32::local_now_parts();
         let text = crate::platform::win32::format_local_datetime(crate::note::now_sec() + 3600);
         let nums: Vec<i32> = text
@@ -27,6 +29,7 @@ impl CustomReminderState {
         if nums.len() == 5 {
             Self {
                 owner,
+                line,
                 year: nums[0],
                 month: nums[1] as u32,
                 day: nums[2] as u32,
@@ -34,7 +37,7 @@ impl CustomReminderState {
                 minute: nums[4] as u32,
             }
         } else {
-            Self { owner, year: y, month: m, day: d, hour: h, minute: min }
+            Self { owner, line, year: y, month: m, day: d, hour: h, minute: min }
         }
     }
 }
@@ -154,7 +157,9 @@ pub fn show(ui: &mut Ui, state: &mut CustomReminderState, actions: &mut Vec<Note
 
     if submit {
         if let Some(t) = ts {
-            actions.push(NoteAction::SetReminder(state.owner.clone(), Some(t)));
+            actions.push(NoteAction::SetLineReminder(
+                state.owner.clone(), state.line, Some(t),
+            ));
         }
     }
     close
@@ -195,7 +200,7 @@ mod tests {
 
     #[test]
     fn picker_renders_without_panic_and_default_is_future() {
-        let mut st = CustomReminderState::new("n1".to_owned());
+        let mut st = CustomReminderState::new("n1".to_owned(), 0);
         let ts = crate::platform::win32::local_datetime_to_unix(
             st.year, st.month, st.day, st.hour, st.minute,
         ).unwrap();

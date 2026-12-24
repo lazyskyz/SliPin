@@ -495,7 +495,7 @@ pub fn show_dialog(ui: &mut Ui, note: &mut Note, actions: &mut Vec<NoteAction>) 
     let title = match kind {
         Dialog::Link => crate::i18n::t("插入链接"),
         Dialog::Font => crate::i18n::t("字体 / 字号"),
-        Dialog::Reminder => crate::i18n::t("到期提醒"),
+        Dialog::Reminder => crate::i18n::t("行内提醒"),
     };
     let vctx = ctx.clone();
     egui::Window::new(title)
@@ -527,8 +527,10 @@ pub fn show_dialog(ui: &mut Ui, note: &mut Note, actions: &mut Vec<NoteAction>) 
                     crate::ui::editor_view::font_picker_contents(ui, note_id.as_str(), note, actions);
                 }
                 Dialog::Reminder => {
+                    let (a, _) = editor_range(ctx, note);
+                    let line = crate::ui::editor_view::cursor_line(note, a);
                     reminder_picked = crate::ui::editor_view::reminder_picker_contents(
-                        ui, note_id.as_str(), actions,
+                        ui, note, line, actions,
                     ) != crate::ui::editor_view::ReminderPick::None;
                 }
             }

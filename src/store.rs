@@ -423,6 +423,7 @@ impl Store {
             Err(_) => Vec::new(),
         };
 
+        let mut migrated_reminder = false;
         for n in &mut notes {
             // 旧格式兼容：存档里没有 tabs 字段时，从 Stickys/<id>.md 迁移。
             if n.tabs.is_empty() {
@@ -435,11 +436,20 @@ impl Store {
             }
             for (i, tab) in n.tabs.iter_mut().enumerate() {
                 tab.text = std::fs::read_to_string(self.tab_md_path(&n.id, i)).unwrap_or_default();
+                // 旧版页面级提醒一次性迁移为正文末尾的行内 `@时间` 待办。
+                if let Some(due) = tab.reminder.take() {
+                    let marker = crate::reminder::format_due_marker(due, crate::note::now_sec());
+                    tab.text = crate::reminder::append_migration_line(&tab.text, &marker);
+                    migrated_reminder = true;
+                }
             }
             n.active_tab = 0;
             n.mode = note::Mode::Display;
             n.needs_geometry = true;
             n.resize_from = None;
+        }
+        if migrated_reminder {
+            self.save(&notes);
         }
 
         if notes.is_empty() {
@@ -914,6 +924,33 @@ mod tests {
             std::fs::read_to_string(new_dir.join("n1_t0.md")).unwrap(),
             "旧目录正文"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 旧版页面级 reminder 必须一次性迁移为正文末尾的行内 `@时间`，且再次加载不重复。
+    #[test]
+    fn legacy_page_reminder_migrates_to_inline_marker() {
+        let dir = std::env::temp_dir().join(format!("ds_rem_{}", new_id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = Store { dir: dir.clone() };
+
+        let mut n = Note::new("n1".to_owned(), crate::note::NoteColor::Yellow, [10.0, 10.0]);
+        n.tabs[0].title = "测试".to_owned();
+        store.save(&[n]);
+        std::fs::write(store.tab_md_path("n1", 0), "原有正文").unwrap();
+        let yaml = std::fs::read_to_string(store.index_path()).unwrap();
+        assert!(!yaml.contains("reminder:"), "新版存档不应再写页面级提醒");
+        std::fs::write(
+            store.index_path(),
+            yaml.replacen("title: 测试", "title: 测试\n    reminder: 1893456000", 1),
+        ).unwrap();
+
+        let loaded = store.load();
+        let text = &loaded[0].tabs[0].text;
+        assert!(text.starts_with("原有正文\n- [ ] 提醒 @"), "旧提醒未迁移: {text}");
+        assert!(!std::fs::read_to_string(store.index_path()).unwrap().contains("reminder:"));
+        assert_eq!(store.load()[0].tabs[0].text, *text, "迁移必须幂等");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
