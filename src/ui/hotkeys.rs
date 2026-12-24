@@ -484,7 +484,7 @@ pub fn show_dialog(ui: &mut Ui, note: &mut Note, actions: &mut Vec<NoteAction>) 
                 Dialog::Reminder => {
                     reminder_picked = crate::ui::editor_view::reminder_picker_contents(
                         ui, note_id.as_str(), actions,
-                    );
+                    ) != crate::ui::editor_view::ReminderPick::None;
                 }
             }
         });

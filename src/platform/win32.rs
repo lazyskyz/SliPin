@@ -1007,45 +1007,102 @@ pub fn show_tray_notification(title: &str, body: &str) {
     });
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct SystemTime {
+    w_year: u16, w_month: u16, w_day_of_week: u16, w_day: u16,
+    w_hour: u16, w_minute: u16, w_second: u16, w_milliseconds: u16,
+}
+
+/// 本地时间相对 UTC 的偏移秒数（含分钟，修正跨日边界）。
+/// 不引入 chrono，保持依赖轻量。
+fn local_utc_offset_secs() -> i64 {
+    extern "system" {
+        fn GetLocalTime(st: *mut SystemTime);
+        fn GetSystemTime(st: *mut SystemTime);
+    }
+    let mut local = SystemTime::default();
+    let mut utc = SystemTime::default();
+    unsafe {
+        GetLocalTime(&mut local);
+        GetSystemTime(&mut utc);
+    }
+    let local_mins = local.w_hour as i64 * 60 + local.w_minute as i64;
+    let utc_mins = utc.w_hour as i64 * 60 + utc.w_minute as i64;
+    let mut off = (local_mins - utc_mins) * 60;
+    if off > 12 * 3600 { off -= 24 * 3600; }
+    if off < -12 * 3600 { off += 24 * 3600; }
+    off
+}
+
+/// 当前本地日期时间分量，用于初始化自定义提醒选择器。
+pub fn local_now_parts() -> (i32, u32, u32, u32, u32) {
+    extern "system" {
+        fn GetLocalTime(st: *mut SystemTime);
+    }
+    let mut st = SystemTime::default();
+    unsafe { GetLocalTime(&mut st); }
+    (
+        st.w_year as i32, st.w_month as u32, st.w_day as u32,
+        st.w_hour as u32, st.w_minute as u32,
+    )
+}
+
+/// 公历日期 → 自 1970-01-01 起的天数（Howard Hinnant days_from_civil）。
+pub fn civil_days(year: i32, month: u32, day: u32) -> i64 {
+    let y = year as i64 - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = month as i64 + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// 自 1970-01-01 起的天数 → 公历 (年, 月, 日)（Howard Hinnant civil_from_days 逆向）。
+pub fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    ( (y + if m <= 2 { 1 } else { 0 }) as i32, m as u32, d as u32 )
+}
+
+/// 把本地日期时间转成 Unix 秒；非法日期（如 2 月 30 日）返回 None。
+/// 与 `format_local_datetime` 共用同一时区偏移计算，保证往返一致。
+pub fn local_datetime_to_unix(
+    year: i32, month: u32, day: u32, hour: u32, minute: u32,
+) -> Option<u64> {
+    if !(1970..=2100).contains(&year) || !(1..=12).contains(&month) || hour > 23 || minute > 59 {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => return None,
+    };
+    if day == 0 || day > max_day {
+        return None;
+    }
+    let days = civil_days(year, month, day);
+    let local_as_utc = days * 86400 + hour as i64 * 3600 + minute as i64 * 60;
+    let unix = local_as_utc - local_utc_offset_secs();
+    (unix >= 0).then_some(unix as u64)
+}
+
 /// 把 Unix 秒格式化为本地时间的 `2026/12/11 9:08`。
 ///
 /// 用 Win32 `GetLocalTime` 拿当前本地时区偏移，再把 UTC 时间平移到同一时区。
 /// 不用引入 chrono，保持依赖轻量。
 pub fn format_local_datetime(unix_sec: u64) -> String {
-    #[repr(C)]
-    #[derive(Default)]
-    struct SystemTime {
-        w_year: u16, w_month: u16, w_day_of_week: u16, w_day: u16,
-        w_hour: u16, w_minute: u16, w_second: u16, w_milliseconds: u16,
-    }
-    extern "system" {
-        fn GetLocalTime(st: *mut SystemTime);
-    }
-    // 取本地当前时间，并取系统给出的 UTC 时间以算偏移。
-    let mut local = SystemTime::default();
-    let mut utc = SystemTime::default();
-    unsafe {
-        GetLocalTime(&mut local);
-    }
-    extern "system" {
-        fn GetSystemTime(st: *mut SystemTime);
-    }
-    unsafe {
-        GetSystemTime(&mut utc);
-    }
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    // 本地与 UTC 的小时差（含分钟，取整到分钟）。
-    let local_mins = local.w_hour as i64 * 60 + local.w_minute as i64;
-    let utc_mins = utc.w_hour as i64 * 60 + utc.w_minute as i64;
-    let offset_mins = local_mins - utc_mins;
-    // 可能跨日：用 now_unix 判断偏移方向修正。
-    let mut off = offset_mins * 60;
-    if off > 12 * 3600 { off -= 24 * 3600; }
-    if off < -12 * 3600 { off += 24 * 3600; }
-
+    let off = local_utc_offset_secs();
     let target = (unix_sec as i64 + off).max(0) as u64;
     // 从 1970-01-01 起算的民用日期（按 UTC 规则，偏移已手动加上）。
     let days = (target / 86400) as i64;
@@ -1064,7 +1121,6 @@ pub fn format_local_datetime(unix_sec: u64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = mp + if mp < 10 { 3 } else { -9 };
     let year = y + if m <= 2 { 1 } else { 0 };
-    let _ = now_unix;
 
     format!("{}/{}/{} {}:{:02}", year, m, d, hour, minute)
 }

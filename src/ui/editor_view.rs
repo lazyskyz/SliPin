@@ -1268,7 +1268,9 @@ pub fn format_bar(
                     }
                     let note_id = id.clone();
                     bar_icon_menu_button(ui, Icon::Bell, bar_chip, bar_ink, crate::i18n::t("提醒"), |ui| {
-                        if reminder_picker_contents(ui, note_id.as_str(), actions) {
+                        if reminder_picker_contents(ui, note_id.as_str(), actions)
+                            != crate::ui::editor_view::ReminderPick::None
+                        {
                             ui.close();
                         }
                     });
@@ -1376,26 +1378,39 @@ pub fn font_picker_contents(ui: &mut Ui, id: &str, note: &mut Note, actions: &mu
     }
 }
 
+/// 提醒菜单的选择结果：直接设定 / 打开自定义日期时间选择器 / 未选择。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReminderPick {
+    None,
+    Chosen,
+    Custom,
+}
+
 /// 提醒选项的公共渲染：底栏铃铛菜单与快捷键对话框（Ctrl+Shift+R）共用。
-/// 点击任一项即 push SetReminder，返回是否点了某项（调用方据此关闭菜单/弹窗）。
-pub fn reminder_picker_contents(ui: &mut Ui, note_id: &str, actions: &mut Vec<NoteAction>) -> bool {
+/// 点击任一项即 push SetReminder 或 OpenCustomReminder，调用方据此关闭菜单/弹窗。
+pub fn reminder_picker_contents(ui: &mut Ui, note_id: &str, actions: &mut Vec<NoteAction>) -> ReminderPick {
     ui.label(RichText::new(crate::i18n::t("到期提醒")).small().strong());
-    let mut picked = false;
+    let mut picked = ReminderPick::None;
     if ui.button(crate::i18n::t("5 分钟后")).clicked() {
         actions.push(NoteAction::SetReminder(note_id.to_owned(), Some(now_sec() + 300)));
-        picked = true;
+        picked = ReminderPick::Chosen;
     }
     if ui.button(crate::i18n::t("30 分钟后")).clicked() {
         actions.push(NoteAction::SetReminder(note_id.to_owned(), Some(now_sec() + 1800)));
-        picked = true;
+        picked = ReminderPick::Chosen;
     }
     if ui.button(crate::i18n::t("1 小时后")).clicked() {
         actions.push(NoteAction::SetReminder(note_id.to_owned(), Some(now_sec() + 3600)));
-        picked = true;
+        picked = ReminderPick::Chosen;
     }
+    if ui.button(crate::i18n::t("自定义…")).clicked() {
+        actions.push(NoteAction::OpenCustomReminder(note_id.to_owned()));
+        picked = ReminderPick::Custom;
+    }
+    ui.separator();
     if ui.button(crate::i18n::t("清除提醒")).clicked() {
         actions.push(NoteAction::SetReminder(note_id.to_owned(), None));
-        picked = true;
+        picked = ReminderPick::Chosen;
     }
     picked
 }

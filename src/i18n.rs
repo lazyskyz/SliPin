@@ -210,6 +210,14 @@ fn en(zh: &'static str) -> Option<&'static str> {
         "1 小时后" => "In 1 hour",
         "清除提醒" => "Clear Reminder",
         "到期提醒" => "Set Reminder",
+        "自定义…" => "Custom…",
+        "自定义提醒" => "Custom Reminder",
+        "请选择未来的时间" => "Choose a future date and time",
+        "日 一 二 三 四 五 六" => "Su Mo Tu We Th Fr Sa",
+        "上一月" => "Previous month",
+        "下一月" => "Next month",
+        "行内提醒" => "Inline Reminders",
+        "行内提醒：{} · 共 {} 条" => "Inline reminders: {} · {} total",
 
         // ---- 便签设置 ----
         "黄色" => "Yellow",

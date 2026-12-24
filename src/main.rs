@@ -12,6 +12,7 @@ mod app;
 mod i18n;
 mod note;
 mod platform;
+mod reminder;
 mod scene;
 mod store;
 mod ui;

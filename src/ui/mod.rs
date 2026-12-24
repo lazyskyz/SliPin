@@ -10,6 +10,7 @@ pub mod icons;
 pub mod markdown;
 pub mod menu;
 pub mod note_view;
+pub mod reminder_view;
 pub mod rich_edit;
 pub mod scene_view;
 pub mod settings_view;
@@ -92,6 +93,8 @@ pub enum NoteAction {
     // ---- 提醒 ----
     /// 设置当前标签页提醒（Unix 秒；None 表示清除）。
     SetReminder(String, Option<u64>),
+    /// 打开自定义日期时间提醒选择器（目标便签 id）。
+    OpenCustomReminder(String),
     // ---- 编辑辅助 ----
     /// 字体缩放步数（每步 10%，Windows 记事本规则：Ctrl+滚轮 / Ctrl+±）。
     FontZoom(i32),

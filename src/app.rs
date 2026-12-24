@@ -133,8 +133,10 @@ pub struct StickyApp {
     pending_delete: Option<(String, Instant)>,
     /// 「再点一次确认删除」提示的到期时间。
     delete_notice_until: Option<Instant>,
-    /// 已触发过的提醒，避免重复弹。
-    fired_reminders: std::collections::HashSet<(String, usize, u64)>,
+    /// 自定义日期时间提醒选择器状态（None = 关闭）。
+    custom_reminder: Option<crate::ui::reminder_view::CustomReminderState>,
+    /// 已触发过的提醒，避免重复弹（便签 id、页索引、到期时刻、行号；页面级用 usize::MAX）。
+    fired_reminders: std::collections::HashSet<(String, usize, u64, usize)>,
 }
 
 impl StickyApp {
@@ -248,6 +250,7 @@ impl StickyApp {
             limit_notice_until: None,
             pending_delete: None,
             delete_notice_until: None,
+            custom_reminder: None,
             fired_reminders: std::collections::HashSet::new(),
         }
     }
@@ -605,9 +608,12 @@ impl StickyApp {
                     if let Some(n) = self.note_mut(&id) {
                         n.tab_mut().reminder = when;
                         n.touch();
-                        self.fired_reminders.retain(|(nid, _, _)| nid != &id);
+                        self.fired_reminders.retain(|(nid, _, _, _)| nid != &id);
                     }
                     self.mark_dirty();
+                }
+                NoteAction::OpenCustomReminder(id) => {
+                    self.custom_reminder = Some(crate::ui::reminder_view::CustomReminderState::new(id));
                 }
                 // ---- 编辑辅助 ----
                 NoteAction::FontZoom(steps) => {
@@ -933,16 +939,27 @@ impl eframe::App for StickyApp {
             }
         }
 
-        // 5) 提醒检查：到期的便签弹一次托盘通知。
+        // 5) 提醒检查：页面级提醒 + 行内 @时间 提醒，各到期弹一次。
         let current = note::now_sec();
         for n in &self.notes {
             for (ti, tab) in n.tabs.iter().enumerate() {
                 if let Some(due) = tab.reminder {
-                    if current >= due && !self.fired_reminders.contains(&(n.id.clone(), ti, due)) {
-                        self.fired_reminders.insert((n.id.clone(), ti, due));
+                    let key = (n.id.clone(), ti, due, usize::MAX);
+                    if current >= due && !self.fired_reminders.contains(&key) {
+                        self.fired_reminders.insert(key);
                         let title = crate::i18n::fmt("便签提醒：{}", &[&tab.title]);
                         let body = n.summary();
                         win32::show_tray_notification(&title, &body);
+                    }
+                }
+                for item in crate::reminder::parse_inline_reminders(&tab.text, current) {
+                    if current >= item.due {
+                        let key = (n.id.clone(), ti, item.due, item.line);
+                        if !self.fired_reminders.contains(&key) {
+                            self.fired_reminders.insert(key);
+                            let title = crate::i18n::fmt("便签提醒：{}", &[&tab.title]);
+                            win32::show_tray_notification(&title, &item.text);
+                        }
                     }
                 }
             }
@@ -1373,6 +1390,7 @@ impl eframe::App for StickyApp {
             || self.about_open
             || self.help_open
             || self.scene_manage_open
+            || self.custom_reminder.is_some()
             || rebind_open;
         let dialog_vid = ViewportId::from_hash_of("slipin_dialog");
         if any_dialog {
@@ -1406,6 +1424,10 @@ impl eframe::App for StickyApp {
                 dw = dw.max(460.0);
                 dh = dh.max(560.0);
             }
+            if self.custom_reminder.is_some() {
+                dw = dw.max(320.0);
+                dh = dh.max(360.0);
+            }
             if dw <= 0.0 {
                 dw = 400.0;
                 dh = 300.0;
@@ -1427,6 +1449,7 @@ impl eframe::App for StickyApp {
             let mut about_open = self.about_open;
             let mut help_open = self.help_open;
             let mut scene_manage_open = self.scene_manage_open;
+            let mut custom_reminder = self.custom_reminder.clone();
             let mut settings_target = self.settings_target.clone();
             let notes = &mut self.notes;
             let scenes = &mut self.scenes;
@@ -1558,6 +1581,34 @@ impl eframe::App for StickyApp {
                     }
                 }
 
+                // 「自定义提醒」窗口：完整日期时间选择器。
+                if let Some(ref mut st) = custom_reminder {
+                    let mut custom_open = true;
+                    let mut close_custom = false;
+                    let resp = egui::Window::new(crate::i18n::t("自定义提醒"))
+                        .resizable(false)
+                        .collapsible(false)
+                        .frame(ui::dialog_window_frame(vctx))
+                        .title_frame(ui::dialog_title_frame(vctx))
+                        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                        .default_width(300.0)
+                        .open(&mut custom_open)
+                        .show(vctx, |w| {
+                            if ui::reminder_view::show(w, st, &mut a) {
+                                close_custom = true;
+                            }
+                        });
+                    if close_custom {
+                        custom_open = false;
+                    }
+                    if !custom_open {
+                        custom_reminder = None;
+                    }
+                    if let Some(r) = resp.map(|r| r.response.rect) {
+                        bounds = Some(bounds.map_or(r, |b| b.union(r)));
+                    }
+                }
+
                 // 「使用说明」窗口：编译期内嵌的中英双语 Markdown，随语言切换。
                 if help_open {
                     let resp = egui::Window::new(crate::i18n::t("使用说明"))
@@ -1616,6 +1667,7 @@ impl eframe::App for StickyApp {
             self.about_open = about_open;
             self.help_open = help_open;
             self.scene_manage_open = scene_manage_open;
+            self.custom_reminder = custom_reminder;
             self.settings_target = settings_target;
 
             // 全部关闭后显式关视口，避免 immediate viewport 残留最后一帧画布。
@@ -1624,6 +1676,7 @@ impl eframe::App for StickyApp {
                 || self.about_open
                 || self.help_open
                 || self.scene_manage_open
+                || self.custom_reminder.is_some()
                 || crate::ui::hotkeys::settings_window_open(&ctx);
             if !still_open {
                 ctx.send_viewport_cmd_to(dialog_vid, ViewportCommand::Close);

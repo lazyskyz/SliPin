@@ -214,6 +214,17 @@ pub fn show(
             ui.close();
         }
     }
+    // 行内 @时间 提醒：显示最近一条与总数，标记直接在正文里编辑。
+    let inline = crate::reminder::parse_inline_reminders(&note.tab().text, now_sec());
+    if !inline.is_empty() {
+        let upcoming = inline.iter().filter(|r| r.due >= now_sec()).min_by_key(|r| r.due);
+        if let Some(next) = upcoming {
+            ui.label(RichText::new(crate::i18n::fmt(
+                "行内提醒：{} · 共 {} 条",
+                &[&reminder_label(next.due), &inline.len()],
+            )).small().weak());
+        }
+    }
 
     if ui.button(labeled(ui, crate::i18n::t("隐藏到托盘"), "Ctrl+H")).clicked() {
         actions.push(NoteAction::Hide(id.clone()));
