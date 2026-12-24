@@ -249,7 +249,7 @@ pub fn show(ui: &mut Ui, note: &mut Note, actions: &mut Vec<NoteAction>) {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         for c in row {
                             let selected = preset_selected && note.color == *c;
-                            // 浅色纸面配深灰字；选中态用「✓」标记，避免白字看不清或加黑框。
+                            // 浅色纸面配纯黑字；选中态用「✓」标记，避免白字看不清或加黑框。
                             let label = if selected {
                                 format!("✓ {}", c.label())
                             } else {
@@ -257,7 +257,7 @@ pub fn show(ui: &mut Ui, note: &mut Note, actions: &mut Vec<NoteAction>) {
                             };
                             let btn = egui::Button::new(
                                 RichText::new(label)
-                                    .color(Color32::from_rgb(34, 34, 34))
+                                    .color(c.ink())
                                     .strong(),
                             )
                             .fill(c.paper())
@@ -426,7 +426,7 @@ pub fn show(ui: &mut Ui, note: &mut Note, actions: &mut Vec<NoteAction>) {
         let text_rgb = note.style.text_rgb.unwrap_or(ink_default);
         field_row(ui, crate::i18n::t("字体颜色"), |ui| {
             // 「默认」与「自定义」同处一个 horizontal，尺寸/基线严格一致。
-            // 「默认」把 text_rgb 置回 None，恢复当前纸面对应的默认墨色（深黑灰）。
+            // 「默认」把 text_rgb 置回 None，恢复默认墨色（纯黑）。
             let id_for_default = id.clone();
             let input = custom_color_field(
                 ui, text_rgb, crate::i18n::t("自定义字体颜色"), "text_rgb", TEXT_SWATCH_W, TEXT_SWATCH_H, false,

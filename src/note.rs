@@ -7,10 +7,11 @@ use egui::Color32;
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 四种便签颜色（黄/绿/蓝/红）：低饱和、高明度的柔和纸面色，
-/// 黄 #FFF8C8、绿 #DDF6D9、蓝 #D9ECF8、红 #FBE4E4。
-/// 默认正文墨色统一为深灰 #222222（比纯黑柔和）；其余色阶（按钮片 / 格式栏 /
-/// 边框）按各自主色压暗派生，保持低饱和、不抢注意力。
+/// 四种便签颜色（黄/绿/蓝/红）：与 Google 图标色系同源但各自偏移色相、
+/// 提亮降饱和，成为适合大面积纸面的便签色：
+/// 黄 #FCE174（暖鹅黄，Google 黄偏橙 → 更明快）、
+/// 绿 #B4E8C6（薄荷豆绿）、蓝 #B0DBFA（晴空蓝）、红 #FBC6B8（珊瑚红）。
+/// 默认正文墨色为纯黑 #000000；其余色阶（按钮片 / 格式栏 / 边框）按主色压暗派生。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum NoteColor {
     #[default]
@@ -21,27 +22,27 @@ pub enum NoteColor {
 }
 
 impl NoteColor {
-    /// 纸面主色（悬停/编辑态）：低饱和柔和便签色。
+    /// 纸面主色（悬停/编辑态）：Google 色系偏移后的便签纸色。
     pub fn paper(self) -> Color32 {
         match self {
-            NoteColor::Yellow => Color32::from_rgb(255, 248, 200), // #FFF8C8 暖米黄
-            NoteColor::Green => Color32::from_rgb(221, 246, 217),  // #DDF6D9 清浅豆绿
-            NoteColor::Blue => Color32::from_rgb(217, 236, 248),   // #D9ECF8 浅天蓝
-            NoteColor::Red => Color32::from_rgb(251, 228, 228),    // #FBE4E4 淡豆沙红
+            NoteColor::Yellow => Color32::from_rgb(252, 225, 116), // #FCE174 暖鹅黄
+            NoteColor::Green => Color32::from_rgb(180, 232, 198),  // #B4E8C6 薄荷豆绿
+            NoteColor::Blue => Color32::from_rgb(176, 219, 250),   // #B0DBFA 晴空蓝
+            NoteColor::Red => Color32::from_rgb(251, 198, 184),    // #FBC6B8 珊瑚红
         }
     }
 
     /// 展示态纸面色：主色略暗一档（×0.985），比悬停态沉稳。
     pub fn paper_display(self) -> Color32 {
         match self {
-            NoteColor::Yellow => Color32::from_rgb(251, 244, 197),
-            NoteColor::Green => Color32::from_rgb(218, 242, 214),
-            NoteColor::Blue => Color32::from_rgb(214, 232, 244),
-            NoteColor::Red => Color32::from_rgb(247, 225, 225),
+            NoteColor::Yellow => Color32::from_rgb(248, 222, 114),
+            NoteColor::Green => Color32::from_rgb(177, 229, 195),
+            NoteColor::Blue => Color32::from_rgb(173, 216, 246),
+            NoteColor::Red => Color32::from_rgb(247, 195, 181),
         }
     }
 
-    /// 底部格式栏按钮片：与纸面同色，浅色底配深灰图标。
+    /// 底部格式栏按钮片：与纸面同色，浅色底配黑色图标。
     pub fn chip(self) -> Color32 {
         self.paper()
     }
@@ -49,25 +50,25 @@ impl NoteColor {
     /// 底部格式栏底色：主色压暗 6%，比纸面深一档承载按钮片。
     pub fn format_bar(self) -> Color32 {
         match self {
-            NoteColor::Yellow => Color32::from_rgb(240, 233, 188),
-            NoteColor::Green => Color32::from_rgb(208, 231, 204),
-            NoteColor::Blue => Color32::from_rgb(204, 222, 233),
-            NoteColor::Red => Color32::from_rgb(236, 214, 214),
+            NoteColor::Yellow => Color32::from_rgb(237, 212, 109),
+            NoteColor::Green => Color32::from_rgb(169, 218, 186),
+            NoteColor::Blue => Color32::from_rgb(165, 206, 235),
+            NoteColor::Red => Color32::from_rgb(236, 186, 173),
         }
     }
 
-    /// 默认正文墨色：统一深灰 #222222，比纯黑柔和，四种纸面均清晰可读。
+    /// 默认正文墨色：纯黑 #000000。
     pub fn ink(self) -> Color32 {
-        Color32::from_rgb(34, 34, 34) // #222222
+        Color32::BLACK
     }
 
-    /// 边框/四角标色：主色压暗 18%，低饱和轻描边。
+    /// 边框/四角标色：主色压暗 15%，柔和同色系描边。
     pub fn border(self) -> Color32 {
         match self {
-            NoteColor::Yellow => Color32::from_rgb(209, 203, 164),
-            NoteColor::Green => Color32::from_rgb(181, 202, 178),
-            NoteColor::Blue => Color32::from_rgb(178, 194, 203),
-            NoteColor::Red => Color32::from_rgb(206, 187, 187),
+            NoteColor::Yellow => Color32::from_rgb(214, 191, 99),
+            NoteColor::Green => Color32::from_rgb(153, 197, 168),
+            NoteColor::Blue => Color32::from_rgb(150, 186, 212),
+            NoteColor::Red => Color32::from_rgb(213, 168, 156),
         }
     }
 
@@ -407,12 +408,12 @@ mod tests {
 
     #[test]
     fn four_colors_use_google_500_palette() {
-        assert_eq!(NoteColor::Yellow.paper(), Color32::from_rgb(255, 248, 200));
-        assert_eq!(NoteColor::Green.paper(), Color32::from_rgb(221, 246, 217));
-        assert_eq!(NoteColor::Blue.paper(), Color32::from_rgb(217, 236, 248));
-        assert_eq!(NoteColor::Red.paper(), Color32::from_rgb(251, 228, 228));
+        assert_eq!(NoteColor::Yellow.paper(), Color32::from_rgb(252, 225, 116));
+        assert_eq!(NoteColor::Green.paper(), Color32::from_rgb(180, 232, 198));
+        assert_eq!(NoteColor::Blue.paper(), Color32::from_rgb(176, 219, 250));
+        assert_eq!(NoteColor::Red.paper(), Color32::from_rgb(251, 198, 184));
         for c in NoteColor::all() {
-            assert_eq!(c.ink(), Color32::from_rgb(34, 34, 34));
+            assert_eq!(c.ink(), Color32::BLACK);
             assert_eq!(c.chip(), c.paper());
         }
         assert_eq!(NoteColor::all().len(), 4);

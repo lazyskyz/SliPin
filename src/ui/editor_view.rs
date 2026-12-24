@@ -33,7 +33,7 @@ fn icon_button(ui: &mut Ui, icon: Icon, chip: Color32, ink: Color32, tip: &str) 
 fn fmt_button(ui: &mut Ui, label: RichText, chip: Color32, tip: &str, active: bool) -> Response {
     let saved_hover = ui.visuals().widgets.hovered.bg_fill;
     ui.visuals_mut().widgets.hovered.bg_fill = chip.lerp_to_gamma(Color32::WHITE, 0.16);
-    let label = label.size(15.0).color(Color32::from_rgb(34, 34, 34));
+    let label = label.size(15.0).color(Color32::BLACK);
     let fill = if active { chip.gamma_multiply(0.78) } else { chip };
     let mut btn = egui::Button::new(label)
         .fill(fill)
