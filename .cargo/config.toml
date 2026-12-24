@@ -1,0 +1,10 @@
+# 工具链由项目自行配置：环境已具备 x86_64-pc-windows-gnu + MSYS2 mingw-w64。
+[build]
+target = "x86_64-pc-windows-gnu"
+
+[target.x86_64-pc-windows-gnu]
+linker = "gcc"
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# 说明：静态 CRT 后 exe 只依赖 Windows 系统 DLL（KERNEL32/USER32/GDI32/OPENGL32 等），
+# 不需要 VC++ 运行库，也不需要任何安装程序。

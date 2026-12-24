@@ -1,0 +1,4 @@
+// Windows 资源脚本：应用图标 + DPI/兼容性 manifest。
+// 由 build.rs 通过 embed-resource 调用 windres 编译并链接进 exe。
+1 ICON "resources/app.ico"
+1 24 "resources/app.manifest"

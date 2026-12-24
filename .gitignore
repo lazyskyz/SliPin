@@ -1,0 +1,15 @@
+/target/
+/dist/
+/SliPin.exe
+/slipin.yaml
+/settings.yaml
+/hotkeys.yaml
+/scenes.yaml
+/slips/
+/stickys/
+/notes/
+/index.yaml
+/desktopsticky.yaml
+*.bak*
+*.log
+.DS_Store

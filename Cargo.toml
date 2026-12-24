@@ -1,0 +1,59 @@
+[package]
+name = "SliPin"
+version = "1.1.0"
+edition = "2021"
+rust-version = "1.95"
+build = "build.rs"
+description = "Lightweight Markdown desktop sticky notes for Windows 11 x64"
+authors = ["lazyskyz"]
+license = "MIT"
+repository = "https://github.com/lazyskyz/SliPin"
+keywords = ["sticky-notes", "markdown", "desktop", "portable", "windows"]
+categories = ["gui"]
+
+[[bin]]
+name = "SliPin"
+path = "src/main.rs"
+
+[dependencies]
+# egui/eframe 官方 GUI 框架。只启用 glow(OpenGL) 后端，避免拉入 wgpu 全家桶。
+egui = "0.38"
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+
+# 托盘：tray-icon 0.28 内部自带 muda 0.22，直接通过 tray_icon::menu 使用，避免两个实例类型不兼容。
+tray-icon = "0.28"
+
+# 成熟常用的 Markdown 解析器（mdBook 同款），只解析不自绘渲染。
+pulldown-cmark = "0.13"
+
+# 元数据持久化（便签正文另存为纯 *.md）。
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+
+# 微软官方精简 Win32 绑定；与 eframe/tray-icon 内部的 windows-sys 版本复用。
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_Registry",
+    "Win32_UI_HiDpi",
+    "Win32_System_SystemServices",
+    "Win32_System_DataExchange",
+    "Win32_System_Ole",
+    "Win32_System_Memory",
+    "Win32_UI_Input_Ime",
+] }
+
+[build-dependencies]
+# 把 app.ico 与 DPI-aware manifest 编进 exe（内部调用 windres / rc.exe）。
+embed-resource = "3"
+
+[profile.release]
+opt-level = "z"        # 优先体积
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
