@@ -5,12 +5,11 @@ use crate::scene::{SceneConfig, MAX_SCENE_GROUPS, MAX_SCENE_ITEMS};
 use crate::ui::{editor_view, EditCommand, NoteAction};
 use egui::{Id, RichText, Ui};
 
-/// 右键菜单里「重命名页面」的输入状态：immediate 视口每帧重建，
+/// 右键菜单里「重命名便签」的输入状态：immediate 视口每帧重建，
 /// 输入缓冲必须存 ctx data 才能跨帧保留。key 带便签 id 避免多便签串台。
 #[derive(Clone, Default)]
 struct RenameState {
     owner: String,
-    tab_idx: usize,
     buffer: String,
 }
 
@@ -107,7 +106,7 @@ pub fn show(
     let rename = ctx.data(|d| d.get_temp::<RenameState>(rsid));
     if let Some(mut rs) = rename {
         if rs.owner == id {
-            ui.label(RichText::new(crate::i18n::t("重命名页面")).strong());
+            ui.label(RichText::new(crate::i18n::t("重命名便签")).strong());
             ui.separator();
             let resp = ui.text_edit_singleline(&mut rs.buffer);
             resp.request_focus();
@@ -122,7 +121,7 @@ pub fn show(
             if enter || submit {
                 let title = rs.buffer.trim().to_owned();
                 if !title.is_empty() {
-                    actions.push(NoteAction::RenameTab(id.clone(), rs.tab_idx, title));
+                    actions.push(NoteAction::RenameNote(id.clone(), title));
                 }
                 ctx.data_mut(|d| d.remove_temp::<RenameState>(rsid));
                 ui.close();
@@ -145,7 +144,7 @@ pub fn show(
 
     // 编辑 / 完成编辑
     if note.mode == Mode::Editor {
-        let has_sel = editor_view::has_selection(&ctx, &id, note.active_tab);
+        let has_sel = editor_view::has_selection(&ctx, &id);
         if ui
             .add_enabled(has_sel, egui::Button::new(labeled(ui, crate::i18n::t("复制"), "Ctrl+C")))
             .clicked()
@@ -178,21 +177,17 @@ pub fn show(
         ui.close();
     }
 
-    // 重命名当前页面：点后菜单切换成输入框（下一帧检测到 ctx data 状态）。
-    if ui.button(crate::i18n::t("重命名页面…")).clicked() {
-        let cur = note.tabs.get(note.active_tab)
-            .map(|t| t.title.clone())
-            .unwrap_or_default();
+    // 重命名便签：点后菜单切换成输入框（下一帧检测到 ctx data 状态）。
+    if ui.button(crate::i18n::t("重命名便签…")).clicked() {
         ctx.data_mut(|d| d.insert_temp(rsid, RenameState {
             owner: id.clone(),
-            tab_idx: note.active_tab,
-            buffer: cur,
+            buffer: note.title.clone(),
         }));
         ctx.request_repaint();
     }
 
     // 行内 @时间 提醒：显示最近一条与总数，标记直接在正文里编辑。
-    let inline = crate::reminder::parse_inline_reminders(&note.tab().text, now_sec());
+    let inline = crate::reminder::parse_inline_reminders(note.text(), now_sec());
     if !inline.is_empty() {
         let upcoming = inline.iter().filter(|r| r.due >= now_sec()).min_by_key(|r| r.due);
         if let Some(next) = upcoming {
@@ -242,28 +237,6 @@ pub fn show(
         }
     });
 
-    // 便签页面：一张便签内的多个页面，切换/新建/关闭从这里进入。
-    ui.menu_button(crate::i18n::t("便签页面"), |ui| {
-        ui.set_min_width(SUBMENU_W);
-        for (i, tab) in note.tabs.iter().enumerate() {
-            let title = if tab.title.is_empty() { crate::i18n::t("无标题") } else { &tab.title };
-            let active = i == note.active_tab;
-            if checked_menu_row(ui, title, active, true).clicked() {
-                actions.push(NoteAction::SwitchTab(id.clone(), i));
-                ui.close();
-            }
-        }
-        ui.separator();
-        if ui.button(crate::i18n::t("新建页面")).clicked() {
-            actions.push(NoteAction::AddTab(id.clone()));
-            ui.close();
-        }
-        if note.tabs.len() > 1 && ui.button(crate::i18n::t("关闭当前页面")).clicked() {
-            actions.push(NoteAction::CloseTab(id.clone(), note.active_tab));
-            ui.close();
-        }
-    });
-
     // 添加到便签场景：勾选 = 当前便签已在该组；点一下加入，再点移出。
     // 满员且未加入的组灰掉，避免点了没反应的困惑。
     ui.menu_button(crate::i18n::t("添加到便签场景"), |ui| {
@@ -297,7 +270,7 @@ pub fn show(
 
     // 「显示全部 / 全部隐藏 / 退出」统一由系统托盘菜单提供，便签右键菜单不再重复。
     if ui.button(labeled(ui, crate::i18n::t("删除此便签"), "Ctrl+Shift+Del")).clicked() {
-        actions.push(NoteAction::Delete(id.clone()));
+        actions.push(NoteAction::DeleteImmediate(id.clone()));
         ui.close();
     }
 }

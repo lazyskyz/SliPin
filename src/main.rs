@@ -56,7 +56,7 @@ fn main() {
 
     // 4) 托盘（Windows 后端自带隐藏消息窗口 + 消息泵，主线程创建即可）。
     let autostart = platform::win32::autostart_enabled();
-    let (menu, autostart_item) = app::build_tray_menu(autostart, &scenes, &notes);
+    let (menu, autostart_item) = app::build_tray_menu(autostart, &scenes, &notes, store.load_trash().len());
     let tray = match TrayIconBuilder::new()
         .with_icon(tray_icon)
         .with_tooltip(i18n::t("SliPin - 桌面便签"))

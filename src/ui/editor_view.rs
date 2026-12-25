@@ -21,7 +21,14 @@ fn icon_button(ui: &mut Ui, icon: Icon, chip: Color32, ink: Color32, tip: &str) 
         .fill(chip)
         .corner_radius(5.0);
     let resp = ui.add(btn);
-    icons::draw(ui.painter(), icons::icon_rect(resp.rect), icon, ink);
+    // 图钉帽按参考图放大后，整枚图标也单独放大一档（0.90 vs 0.68），
+    // 保证 26×22 的顶栏 chip 里钉帽清晰可辨；其它图标保持原比例与对齐。
+    let rect = if matches!(icon, Icon::Pin) {
+        icons::icon_rect_xl(resp.rect)
+    } else {
+        icons::icon_rect(resp.rect)
+    };
+    icons::draw(ui.painter(), rect, icon, ink);
     resp.on_hover_text(tip)
 }
 
@@ -270,13 +277,14 @@ pub fn render(
     );
     let natural_h = ui.fonts_mut(|f| f.layout_job(probe_job)).size().y + 12.0;
     let edit_h = avail.height().max(natural_h).max(60.0);
-    let edit_id = egui::Id::unique(("slipin_editor", id.as_str(), note.active_tab));
+    let edit_id = egui::Id::unique(("slipin_editor", id.as_str()));
     // egui 的 widget focus 按 viewport_id 隔离：NoteAction::Edit 在根视口处理，
     // 必须把焦点请求排到便签自己的 immediate viewport 里，TextEdit 才会吃到键盘。
     if focus_requested {
         ui.memory_mut(|m| m.request_focus(edit_id));
     }
-    let format_key = format_selection_id(id.as_str(), note.active_tab);
+    let jump_line = take_editor_jump(ui.ctx(), &id);
+    let format_key = format_selection_id(id.as_str());
     // 选区快照：TextEdit 失焦帧 egui 会把选区折叠成单光标，点格式栏按钮正是失焦帧，
     // 所以要在渲染前读取上一帧的真实选区，供按钮回调使用。索引现在对应 plain 字符。
     let selection_snapshot = TextEditState::load(ui.ctx(), edit_id)
@@ -353,6 +361,9 @@ pub fn render(
             .layouter(&mut layouter)
             .hint_text(crate::i18n::t("在此输入内容 …")),
     );
+    if let Some(line) = jump_line {
+        apply_editor_jump(ui.ctx(), edit_id, &rich.plain, line);
+    }
     if resp.changed() {
         // 用户输入只改了 plain；styles 要按公共前/后缀对齐到新字符，再编码回 markdown。
         // 无选区按 B/I/删除线锁定的样式在这里覆盖到新字符（记事本式待输入状态）。
@@ -413,10 +424,11 @@ fn render_blocks(
     );
     let row_ratio = ui.fonts_mut(|f| f.row_height(&FontId::new(100.0, font_id.family.clone())) / 100.0);
     let line_spacing = note.style.line_spacing;
-    let edit_id = egui::Id::unique(("slipin_editor", id.as_str(), note.active_tab));
+    let edit_id = egui::Id::unique(("slipin_editor", id.as_str()));
     if focus_requested {
         ui.memory_mut(|m| m.request_focus(edit_id));
     }
+    let jump_line = take_editor_jump(ui.ctx(), &id);
     let mut changed = false;
 
     // 右键菜单命令：Copy/Cut/Paste/SelectAll 都是全局事件，由当前聚焦的 TextEdit 处理。
@@ -465,7 +477,7 @@ fn render_blocks(
                 let blk_id = if bi == 0 {
                     edit_id
                 } else {
-                    egui::Id::unique(("ds_block", id.as_str(), note.active_tab, bi))
+                    egui::Id::unique(("ds_block", id.as_str(), bi))
                 };
                 let styles_snap = rich.styles.clone();
                 let layouter_font = font_id.clone();
@@ -505,7 +517,7 @@ fn render_blocks(
                 *styles = rich.styles;
             }
             EditBlock::Table(table) => {
-                if draw_table_editor(ui, note, &id, bi, table, &font_id, ink, row_ratio, line_spacing) {
+                if draw_table_editor(ui, &id, bi, table, &font_id, ink, row_ratio, line_spacing) {
                     changed = true;
                 }
             }
@@ -517,6 +529,10 @@ fn render_blocks(
         *note.text_mut() = md;
         note.edit_rich = Some(table_edit::blocks_to_rich(&blocks));
         actions.push(NoteAction::TextChanged(id.clone()));
+    }
+    if let Some(line) = jump_line {
+        let plain = note.edit_rich.as_ref().map(|r| r.plain.as_str()).unwrap_or("");
+        apply_editor_jump(ui.ctx(), edit_id, plain, line);
     }
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         actions.push(NoteAction::FinishEdit(id.clone()));
@@ -530,7 +546,6 @@ fn render_blocks(
 /// 每格为独立 TextEdit；Tab / Shift+Tab / Enter / 上下方向键在格间移动。
 fn draw_table_editor(
     ui: &mut Ui,
-    note: &Note,
     note_id: &str,
     bi: usize,
     table: &mut TableBlock,
@@ -576,7 +591,7 @@ fn draw_table_editor(
     }
 
     let cell_id = |r: usize, c: usize| {
-        egui::Id::unique(("ds_cell", note_id, note.active_tab, bi, r, c))
+        egui::Id::unique(("ds_cell", note_id, bi, r, c))
     };
     let mut focus_target: Option<egui::Id> = None;
     let mut append_row = false;
@@ -751,8 +766,8 @@ fn sync_styles(
 /// 格式栏记住的「上一次有效选区」跨帧保留。
 /// egui 的 TextEdit 每帧都会把存进去的选区折叠成单光标（见 builder.rs），
 /// 所以只写回 TextEditState 撑不到用户点开菜单的那一帧；必须另存一份。
-fn format_selection_id(note_id: &str, tab: usize) -> egui::Id {
-    egui::Id::unique(("slipin_format_selection", note_id, tab))
+fn format_selection_id(note_id: &str) -> egui::Id {
+    egui::Id::unique(("slipin_format_selection", note_id))
 }
 
 /// 跨视口编辑命令的暂存槽：右键菜单视口写，便签视口下一帧读走执行。
@@ -781,6 +796,47 @@ fn take_editor_focus(ctx: &egui::Context, note_id: &str) -> bool {
     })
 }
 
+/// 从「提醒清单」跳转：把便签正文光标落到指定行（0 起），由便签视口消费。
+pub fn queue_editor_jump(ctx: &egui::Context, note_id: &str, line: usize) {
+    ctx.data_mut(|d| d.insert_temp(editor_jump_request_id(), (note_id.to_owned(), line)));
+}
+
+fn editor_jump_request_id() -> egui::Id {
+    egui::Id::unique("slipin_editor_jump_request")
+}
+
+fn take_editor_jump(ctx: &egui::Context, note_id: &str) -> Option<usize> {
+    ctx.data_mut(|d| {
+        let hit = d.get_temp::<(String, usize)>(editor_jump_request_id());
+        match hit {
+            Some((owner, line)) if owner == note_id => {
+                d.remove_temp::<(String, usize)>(editor_jump_request_id());
+                Some(line)
+            }
+            _ => None,
+        }
+    })
+}
+
+/// 把字符索引定位到正文第 `line` 行的行首，并让 TextEdit 获得焦点。
+fn apply_editor_jump(ctx: &egui::Context, edit_id: egui::Id, plain: &str, line: usize) {
+    let char_idx = plain
+        .char_indices()
+        .filter(|&(_, c)| c == '\n')
+        .nth(line)
+        .map(|(i, _)| i + 1)
+        .unwrap_or(plain.len());
+    let char_idx = plain[..char_idx].chars().count();
+    if let Some(mut state) = TextEditState::load(ctx, edit_id) {
+        state.cursor.set_char_range(Some(CCursorRange::one(
+            CCursor::new(char_idx),
+        )));
+        state.store(ctx, edit_id);
+    }
+    ctx.memory_mut(|m| m.request_focus(edit_id));
+    ctx.request_repaint();
+}
+
 pub fn queue_edit_command(ctx: &egui::Context, note_id: &str, cmd: crate::ui::EditCommand) {
     ctx.data_mut(|d| {
         d.insert_temp(
@@ -807,8 +863,8 @@ pub fn take_edit_command(
 }
 
 /// 右键菜单视口判断当前便签是否有非空的文本选区（复用格式栏的选区快照）。
-pub fn has_selection(ctx: &egui::Context, note_id: &str, tab: usize) -> bool {
-    ctx.data(|d| d.get_temp::<(usize, usize)>(format_selection_id(note_id, tab)))
+pub fn has_selection(ctx: &egui::Context, note_id: &str) -> bool {
+    ctx.data(|d| d.get_temp::<(usize, usize)>(format_selection_id(note_id)))
         .is_some_and(|(a, b)| a < b)
 }
 
@@ -842,10 +898,10 @@ fn range_from_snapshot(
 }
 
 /// 由 plain 字符索引换算出所在正文行号（0 起）。
-/// 富文本编码逐行保真、不改变行数，所以该行号可直接用于 `tab.text` 的行操作。
+/// 富文本编码逐行保真、不改变行数，所以该行号可直接用于 正文的行操作。
 pub fn cursor_line(note: &Note, char_idx: usize) -> usize {
     let plain = note.edit_rich.as_ref().map(|r| r.plain.as_str()).unwrap_or("");
-    let src = if plain.is_empty() { note.tab().text.as_str() } else { plain };
+    let src = if plain.is_empty() { note.text() } else { plain };
     src.chars().take(char_idx).filter(|&c| c == '\n').count()
 }
 
@@ -1089,8 +1145,8 @@ pub fn format_bar(
     let id = note.id.clone();
     let bar_ink = note.color.ink();
     let bar_chip = note.color.chip();
-    let edit_id = egui::Id::unique(("slipin_editor", id.as_str(), note.active_tab));
-    let format_key = format_selection_id(id.as_str(), note.active_tab);
+    let edit_id = egui::Id::unique(("slipin_editor", id.as_str()));
+    let format_key = format_selection_id(id.as_str());
 
     ui.scope_builder(UiBuilder::new().max_rect(bar_rect), |ui| {
         // 按钮整体放大一号后，压缩水平间距，避免默认 413px 宽的便签里按钮被挤出栏外。
@@ -1277,13 +1333,11 @@ pub fn format_bar(
                         actions.push(NoteAction::New);
                     }
                     let line = cursor_line(note, sel_a);
-                    bar_icon_menu_button(ui, Icon::Bell, bar_chip, bar_ink, crate::i18n::t("提醒"), |ui| {
-                        if reminder_picker_contents(ui, note, line, actions)
-                            != crate::ui::editor_view::ReminderPick::None
-                        {
-                            ui.close();
-                        }
-                    });
+                    // 铃铛打开独立的「提醒清单」窗口：集中列出全部待触发提醒，
+                    // 并在窗口底部保留给当前行快捷设提醒的入口，避免小窗口裁掉弹层。
+                    if bar_icon_button(ui, Icon::Bell, bar_chip, bar_ink, crate::i18n::t("提醒清单")).clicked() {
+                        actions.push(NoteAction::OpenReminderList(id.clone(), line));
+                    }
                 });
             });
         });
@@ -1407,7 +1461,12 @@ pub fn reminder_picker_contents(
     let id = note.id.clone();
     let now = now_sec();
     let mut picked = ReminderPick::None;
-    if let Some(m) = crate::reminder::line_reminder(&note.tab().text, line, now) {
+    if ui.button(crate::i18n::t("提醒清单…")).clicked() {
+        actions.push(NoteAction::OpenReminderList(id.clone(), line));
+        picked = ReminderPick::Chosen;
+    }
+    ui.separator();
+    if let Some(m) = crate::reminder::line_reminder(note.text(), line, now) {
         let label = crate::i18n::fmt(
             "本行提醒：{}",
             &[&crate::reminder::format_remaining(m.due)],

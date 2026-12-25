@@ -182,6 +182,38 @@ pub fn parse_inline_reminders(text: &str, now: u64) -> Vec<InlineReminder> {
     out
 }
 
+/// 汇总清单里的一条行内提醒（跨便签）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReminderEntry {
+    pub note_id: String,
+    pub note_title: String,
+    pub line: usize,
+    pub text: String,
+    pub due: u64,
+}
+
+/// 收集所有便签的行内提醒，按到期时间升序，供「提醒清单」使用。
+pub fn collect_inline_reminders(notes: &[crate::note::Note], now: u64) -> Vec<ReminderEntry> {
+    let mut out = Vec::new();
+    for n in notes {
+        for r in parse_inline_reminders(n.text(), now) {
+            out.push(ReminderEntry {
+                note_id: n.id.clone(),
+                note_title: if n.title.trim().is_empty() {
+                    crate::i18n::t("无标题").to_owned()
+                } else {
+                    n.title.clone()
+                },
+                line: r.line,
+                text: r.text,
+                due: r.due,
+            });
+        }
+    }
+    out.sort_by_key(|r| r.due);
+    out
+}
+
 /// 按行号取行在 `text` 中的字节区间 `[start, end)`（含行尾换行）。
 fn line_byte_range(text: &str, line: usize) -> Option<(usize, usize)> {
     let mut start = 0;
@@ -303,14 +335,15 @@ mod tests {
 
     #[test]
     fn parses_hhmm_and_strips_marker() {
-        let now = crate::platform::win32::local_datetime_to_unix(2026, 12, 24, 10, 0).unwrap();
+        let (y, m, d, _, _) = local_ymd_hm(crate::note::now_sec());
+        let now = crate::platform::win32::local_datetime_to_unix(y, m, d, 0, 0).unwrap();
         let got = parse_inline_reminders("- [ ] 交报表 @18:30\n普通行", now);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].line, 0);
         assert_eq!(got[0].text, "- [ ] 交报表");
         assert_eq!(
             got[0].due,
-            crate::platform::win32::local_datetime_to_unix(2026, 12, 24, 18, 30).unwrap(),
+            crate::platform::win32::local_datetime_to_unix(y, m, d, 18, 30).unwrap(),
         );
     }
 
@@ -382,8 +415,9 @@ mod tests {
 
     #[test]
     fn apply_line_marker_inserts_replaces_and_clears() {
-        let now = crate::platform::win32::local_datetime_to_unix(2026, 12, 24, 10, 0).unwrap();
-        let due = crate::platform::win32::local_datetime_to_unix(2026, 12, 24, 18, 30).unwrap();
+        let (y, m, d, _, _) = local_ymd_hm(crate::note::now_sec());
+        let now = crate::platform::win32::local_datetime_to_unix(y, m, d, 0, 0).unwrap();
+        let due = crate::platform::win32::local_datetime_to_unix(y, m, d, 18, 30).unwrap();
         let src = "第一行\n交报表\n第三行\n";
         let set = apply_line_marker(src, 1, Some("@18:30"), now);
         assert_eq!(set, "第一行\n交报表 @18:30\n第三行\n");
@@ -392,6 +426,28 @@ mod tests {
         assert_eq!(replaced, "第一行\n交报表 @12-25 09:00\n第三行\n");
         let cleared = apply_line_marker(&replaced, 1, None, now);
         assert_eq!(cleared, src);
+    }
+
+    #[test]
+    fn collects_inline_reminders_across_notes_sorted_by_due() {
+        use crate::note::Note;
+        let now = crate::note::now_sec();
+        let marker_in = |secs: u64| {
+            let (y, m, d, h, min) = local_ymd_hm(now + secs);
+            format!("@{y:04}-{m:02}-{d:02} {h:02}:{min:02}")
+        };
+        let mut n1 = Note::new("n1".to_owned(), crate::note::NoteColor::Yellow, [0.0, 0.0]);
+        *n1.text_mut() = format!("晚些交报表 {}\n明早开会 {}", marker_in(7200), marker_in(3600));
+        let mut n2 = Note::new("n2".to_owned(), crate::note::NoteColor::Green, [10.0, 10.0]);
+        *n2.text_mut() = format!("上午提醒 {}", marker_in(1800));
+        let got = collect_inline_reminders(&[n1, n2], now);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0].text, "上午提醒");
+        assert_eq!(got[0].note_id, "n2");
+        assert_eq!(got[1].text, "明早开会");
+        assert_eq!(got[1].note_id, "n1");
+        assert_eq!(got[2].text, "晚些交报表");
+        assert_eq!(got[2].note_id, "n1");
     }
 
     #[test]

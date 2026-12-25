@@ -76,6 +76,12 @@ pub fn icon_rect_md(r: Rect) -> Rect {
     Rect::from_center_size(r.center(), Vec2::splat(s))
 }
 
+/// 大号图标比例（0.90）：图钉专用，顶栏 26×22 chip 里也能看清放大的钉帽。
+pub fn icon_rect_xl(r: Rect) -> Rect {
+    let s = r.height().min(r.width()) * 0.90;
+    Rect::from_center_size(r.center(), Vec2::splat(s))
+}
+
 /// 在 rect 上绘制图标。所有描边端点/拐角补圆，模拟 SVG 的 round cap / round join。
 pub fn draw(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
     let g = geom(icon);

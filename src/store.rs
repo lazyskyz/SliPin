@@ -2,16 +2,18 @@
 //!
 //! ```
 //! <exe 目录>/
-//! ├── slipin.yaml              # 位置 / 颜色 / 锁定 / 标签标题 / 修改时间 / 提醒
-//! └── slips/
-//!     ├── nXXXX_t0.md         # 第 1 张标签页的纯 Markdown 正文
-//!     └── nXXXX_t1.md         # 第 2 张标签页
+//! ├── slipin.yaml              # 位置 / 颜色 / 锁定 / 标题 / 修改时间
+//! ├── slips/
+//! │   └── nXXXX.md            # 该便签唯一的纯 Markdown 正文
+//! └── trash/                   # 回收站：7 天缓冲后自动彻底删除
+//!     ├── nXXXX.md            # 被删便签的正文
+//!     └── nXXXX.yaml          # 完整元数据 + deleted_at（Unix 秒）
 //! ```
 //! 配置文件用易读的 YAML，正文永远是可以直接用记事本 / VS Code 打开的 `*.md`；
 //! 便签窗口序号只是显示层。旧版 `index.yaml` / `notes/` / `stickys/` / `DesktopSticky.yaml` /
 //! `desktopsticky.yaml` / `Stickys/` 会在 load 时自动迁移到 `slipin.yaml` / `slips/`，不丢数据。
 
-use crate::note::{self, Note, NoteColor, Tab};
+use crate::note::{self, Note, NoteColor};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,6 +25,17 @@ struct IndexFile {
     version: u32,
     #[serde(default)]
     notes: Vec<Note>,
+}
+
+/// 回收站缓冲天数：删除后 7 天内可还原，到期自动彻底删除。
+pub const TRASH_TTL_SECS: u64 = 7 * 24 * 3600;
+
+/// 回收站条目：便签完整元数据（含位置/颜色/样式/锁定/置顶）+ 删除时刻。
+/// 正文单独存 `trash/<id>.md`，不进 YAML。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TrashEntry {
+    pub deleted_at: u64,
+    pub note: Note,
 }
 
 /// 全局默认字体/字号：新建便签沿用「上一次配置的字体、字号」，直到用户在
@@ -402,10 +415,12 @@ impl Store {
         }
     }
 
-    fn legacy_md_path(&self, id: &str) -> PathBuf {
+    /// 一张便签唯一一份正文文件。
+    fn md_path(&self, id: &str) -> PathBuf {
         self.notes_dir().join(format!("{id}.md"))
     }
 
+    /// 旧版多页正文文件，仅用于加载旧存档时合并迁移。
     fn tab_md_path(&self, id: &str, tab: usize) -> PathBuf {
         self.notes_dir().join(format!("{id}_t{tab}.md"))
     }
@@ -423,32 +438,54 @@ impl Store {
             Err(_) => Vec::new(),
         };
 
-        let mut migrated_reminder = false;
+        let mut migrated = false;
         for n in &mut notes {
-            // 旧格式兼容：存档里没有 tabs 字段时，从 Stickys/<id>.md 迁移。
-            if n.tabs.is_empty() {
-                let legacy = std::fs::read_to_string(self.legacy_md_path(&n.id)).unwrap_or_default();
-                n.tabs.push(Tab {
-                    title: "无标题".to_owned(),
-                    text: legacy,
-                    reminder: None,
-                });
-            }
-            for (i, tab) in n.tabs.iter_mut().enumerate() {
-                tab.text = std::fs::read_to_string(self.tab_md_path(&n.id, i)).unwrap_or_default();
-                // 旧版页面级提醒一次性迁移为正文末尾的行内 `@时间` 待办。
-                if let Some(due) = tab.reminder.take() {
-                    let marker = crate::reminder::format_due_marker(due, crate::note::now_sec());
-                    tab.text = crate::reminder::append_migration_line(&tab.text, &marker);
-                    migrated_reminder = true;
+            let legacy_tabs = std::mem::take(&mut n.legacy_tabs);
+            if legacy_tabs.is_empty() {
+                // 新格式：一张便签一份正文。
+                n.text = std::fs::read_to_string(self.md_path(&n.id)).unwrap_or_default();
+            } else {
+                // 旧多页存档：按页序合并为一份正文，旧页面级提醒一次性迁移为行内 `@时间` 待办。
+                let mut parts: Vec<String> = Vec::new();
+                for (i, tab) in legacy_tabs.iter().enumerate() {
+                    let mut body = if i == 0 {
+                        std::fs::read_to_string(self.tab_md_path(&n.id, i))
+                            .or_else(|_| std::fs::read_to_string(self.md_path(&n.id)))
+                            .unwrap_or_default()
+                    } else {
+                        std::fs::read_to_string(self.tab_md_path(&n.id, i)).unwrap_or_default()
+                    };
+                    if let Some(due) = tab.reminder {
+                        let marker = crate::reminder::format_due_marker(due, crate::note::now_sec());
+                        body = crate::reminder::append_migration_line(&body, &marker);
+                    }
+                    if !body.trim().is_empty() {
+                        if i == 0 {
+                            parts.push(body);
+                        } else {
+                            let heading = if tab.title.trim().is_empty() {
+                                crate::i18n::t("无标题")
+                            } else {
+                                &tab.title
+                            };
+                            parts.push(format!("## {heading}\n\n{body}"));
+                        }
+                    }
+                    let _ = std::fs::remove_file(self.tab_md_path(&n.id, i));
                 }
+                n.text = parts.join("\n\n");
+                if let Some(first) = legacy_tabs.first() {
+                    if !first.title.trim().is_empty() {
+                        n.title = first.title.clone();
+                    }
+                }
+                migrated = true;
             }
-            n.active_tab = 0;
             n.mode = note::Mode::Display;
             n.needs_geometry = true;
             n.resize_from = None;
         }
-        if migrated_reminder {
+        if migrated {
             self.save(&notes);
         }
 
@@ -458,12 +495,8 @@ impl Store {
             let scale = crate::platform::win32::native_pixels_per_point();
             let screen = [sx / scale, sy / scale, sw / scale, sh / scale];
             let pos = note::first_note_pos(screen, [413.0, 333.0]);
-            let mut first = Note::new(new_id(), NoteColor::Yellow, pos);
-            first.tabs = vec![Tab {
-                title: "欢迎".to_owned(),
-                text: String::new(),
-                reminder: None,
-            }];
+            let mut first = Note::new(new_id(), NoteColor::Gold, pos);
+            first.title = "欢迎".to_owned();
             notes.push(first);
             self.save(&notes);
         }
@@ -471,16 +504,14 @@ impl Store {
         notes
     }
 
-    /// 立即写盘：元数据 + 每张标签页的 .md（有序列表重编号后落盘）。
+    /// 立即写盘：元数据 + 每张便签唯一一份 .md（有序列表重编号后落盘）。
     pub fn save(&self, notes: &[Note]) {
         let _ = std::fs::create_dir_all(self.notes_dir());
 
         for n in notes {
-            for (i, tab) in n.tabs.iter().enumerate() {
-                let styled = crate::ui::rich_edit::normalize_styled_list_markers(&tab.text);
-                let normalized = normalize_ordered_lists(&styled);
-                let _ = std::fs::write(self.tab_md_path(&n.id, i), normalized);
-            }
+            let styled = crate::ui::rich_edit::normalize_styled_list_markers(n.text());
+            let normalized = normalize_ordered_lists(&styled);
+            let _ = std::fs::write(self.md_path(&n.id), normalized);
         }
 
         let index = IndexFile {
@@ -496,18 +527,133 @@ impl Store {
         }
     }
 
-    /// 删除便签时同步删除它的所有 .md。
-    pub fn delete_note_file(&self, id: &str) {
-        let _ = std::fs::remove_file(self.legacy_md_path(id));
-        if let Ok(rd) = std::fs::read_dir(self.notes_dir()) {
-            let prefix = format!("{id}_t");
+    // ---------------------------------------------------------------- 回收站
+
+    fn trash_dir(&self) -> PathBuf {
+        self.dir.join("trash")
+    }
+
+    fn trash_md_path(&self, id: &str) -> PathBuf {
+        self.trash_dir().join(format!("{id}.md"))
+    }
+
+    fn trash_yaml_path(&self, id: &str) -> PathBuf {
+        self.trash_dir().join(format!("{id}.yaml"))
+    }
+
+    /// 读取回收站全部条目（按删除时间倒序），并加载各自的 Markdown 正文。
+    pub fn load_trash(&self) -> Vec<TrashEntry> {
+        let mut out = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(self.trash_dir()) {
             for entry in rd.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.ends_with(".yaml") {
+                    continue;
+                }
+                let id = &name[..name.len() - 5];
+                let Ok(yaml) = std::fs::read_to_string(entry.path()) else { continue };
+                let Ok(mut item) = serde_yaml::from_str::<TrashEntry>(&yaml) else { continue };
+                item.note.text = std::fs::read_to_string(self.trash_md_path(id))
+                    .unwrap_or_default();
+                item.note.mode = note::Mode::Display;
+                item.note.needs_geometry = true;
+                item.note.pointer_inside = false;
+                item.note.resize_from = None;
+                out.push(item);
+            }
+        }
+        out.sort_by(|a, b| {
+            b.deleted_at.cmp(&a.deleted_at)
+                .then_with(|| b.note.id.cmp(&a.note.id))
+        });
+        out
+    }
+
+    /// 把便签移入回收站：元数据 + `deleted_at` 写 `trash/<id>.yaml`，正文移到 `trash/<id>.md`。
+    pub fn move_to_trash(&self, n: &Note) {
+        let _ = std::fs::create_dir_all(self.trash_dir());
+        let entry = TrashEntry {
+            deleted_at: note::now_sec(),
+            note: n.clone(),
+        };
+        if let Ok(yaml) = serde_yaml::to_string(&entry) {
+            let tmp = self.trash_dir().join(format!("{}.yaml.tmp", n.id));
+            if std::fs::write(&tmp, yaml).is_ok() {
+                let _ = std::fs::rename(&tmp, self.trash_yaml_path(&n.id));
+            }
+        }
+        let src = self.md_path(&n.id);
+        let dst = self.trash_md_path(&n.id);
+        if std::fs::rename(&src, &dst).is_err() {
+            if let Ok(body) = std::fs::read_to_string(&src) {
+                let _ = std::fs::write(&dst, body);
+                let _ = std::fs::remove_file(&src);
+            }
+        }
+        // 旧版可能残留的 _tN.md 一并清掉。
+        if let Ok(rd) = std::fs::read_dir(self.notes_dir()) {
+            let prefix = format!("{}_t", n.id);
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
                 if name.starts_with(&prefix) && name.ends_with(".md") {
-                    let _ = std::fs::remove_file(entry.path());
+                    let _ = std::fs::remove_file(e.path());
                 }
             }
         }
+    }
+
+    /// 从回收站还原指定便签：位置/颜色/字号/锁定/置顶/正文完整恢复。
+    pub fn restore_from_trash(&self, id: &str) -> Option<Note> {
+        let yaml = std::fs::read_to_string(self.trash_yaml_path(id)).ok()?;
+        let entry: TrashEntry = serde_yaml::from_str(&yaml).ok()?;
+        let _ = std::fs::create_dir_all(self.notes_dir());
+        let src = self.trash_md_path(id);
+        let dst = self.md_path(id);
+        if std::fs::rename(&src, &dst).is_err() {
+            if let Ok(body) = std::fs::read_to_string(&src) {
+                let _ = std::fs::write(&dst, body);
+                let _ = std::fs::remove_file(&src);
+            }
+        }
+        let _ = std::fs::remove_file(self.trash_yaml_path(id));
+        let mut note = entry.note;
+        note.text = std::fs::read_to_string(&dst).unwrap_or_default();
+        note.hidden = false;
+        note.mode = note::Mode::Display;
+        note.needs_geometry = true;
+        note.pointer_inside = false;
+        note.resize_from = None;
+        Some(note)
+    }
+
+    /// 彻底删除回收站中的一条（正文 + 元数据）。
+    pub fn purge_trash_entry(&self, id: &str) {
+        let _ = std::fs::remove_file(self.trash_md_path(id));
+        let _ = std::fs::remove_file(self.trash_yaml_path(id));
+    }
+
+    /// 清空回收站文件（保留空目录）。
+    pub fn clear_trash(&self) {
+        if let Ok(rd) = std::fs::read_dir(self.trash_dir()) {
+            for e in rd.flatten() {
+                if e.path().is_file() {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+
+    /// 清理超过 7 天的回收站条目，返回清理条数。
+    pub fn purge_expired_trash(&self) -> usize {
+        let now = note::now_sec();
+        let mut purged = 0;
+        for item in self.load_trash() {
+            if now.saturating_sub(item.deleted_at) >= TRASH_TTL_SECS {
+                self.purge_trash_entry(&item.note.id);
+                purged += 1;
+            }
+        }
+        purged
     }
 }
 
@@ -569,7 +715,7 @@ pub fn normalize_ordered_lists(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{new_id, normalize_ordered_lists, IndexFile, KeyBinding, KeyBindings, PeekConfig, Store, StyleDefaults, ACTION_DEFS};
-    use crate::note::{Note, NoteColor, Tab};
+    use crate::note::{Note, NoteColor};
 
     #[test]
     fn first_run_note_has_empty_body() {
@@ -577,21 +723,15 @@ mod tests {
         let store = Store { dir: dir.clone() };
         let notes = store.load();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].tabs.len(), 1);
-        assert!(notes[0].tabs[0].text.is_empty(), "首次打开的便签正文应为空");
+        assert!(notes[0].text.is_empty(), "首次打开的便签正文应为空");
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn yaml_index_roundtrip_skips_runtime_fields() {
-        let note = Note {
-            tabs: vec![Tab {
-                title: "欢迎".to_owned(),
-                text: "正文不进 yaml".to_owned(),
-                reminder: None,
-            }],
-            ..Note::new("n1".to_owned(), NoteColor::Yellow, [12.0, 34.0])
-        };
+        let mut note = Note::new("n1".to_owned(), NoteColor::Yellow, [12.0, 34.0]);
+        note.title = "欢迎".to_owned();
+        note.text = "正文不进 yaml".to_owned();
         let index = IndexFile { version: 2, notes: vec![note] };
         let yaml = serde_yaml::to_string(&index).expect("serialize yaml");
         // 持久化字段在，运行时字段与正文都不在。
@@ -600,12 +740,13 @@ mod tests {
         assert!(!yaml.contains("pointer_inside"));
         assert!(!yaml.contains("needs_geometry"));
         assert!(!yaml.contains("正文不进 yaml"));
+        assert!(!yaml.contains("tabs:"));
         // 能读回。
         let back: IndexFile = serde_yaml::from_str(&yaml).expect("parse yaml");
         assert_eq!(back.notes.len(), 1);
         assert_eq!(back.notes[0].id, "n1");
-        assert_eq!(back.notes[0].tabs[0].title, "欢迎");
-        assert!(back.notes[0].tabs[0].text.is_empty());
+        assert_eq!(back.notes[0].title, "欢迎");
+        assert!(back.notes[0].text.is_empty());
     }
 
 
@@ -936,21 +1077,111 @@ mod tests {
         let store = Store { dir: dir.clone() };
 
         let mut n = Note::new("n1".to_owned(), crate::note::NoteColor::Yellow, [10.0, 10.0]);
-        n.tabs[0].title = "测试".to_owned();
+        n.title = "测试".to_owned();
         store.save(&[n]);
-        std::fs::write(store.tab_md_path("n1", 0), "原有正文").unwrap();
+        std::fs::write(store.md_path("n1"), "原有正文").unwrap();
         let yaml = std::fs::read_to_string(store.index_path()).unwrap();
         assert!(!yaml.contains("reminder:"), "新版存档不应再写页面级提醒");
         std::fs::write(
             store.index_path(),
-            yaml.replacen("title: 测试", "title: 测试\n    reminder: 1893456000", 1),
+            yaml.replacen("title: 测试", "title: 测试\n  tabs:\n  - title: 测试\n    reminder: 1893456000", 1),
         ).unwrap();
 
         let loaded = store.load();
-        let text = &loaded[0].tabs[0].text;
+        let text = &loaded[0].text;
         assert!(text.starts_with("原有正文\n- [ ] 提醒 @"), "旧提醒未迁移: {text}");
         assert!(!std::fs::read_to_string(store.index_path()).unwrap().contains("reminder:"));
-        assert_eq!(store.load()[0].tabs[0].text, *text, "迁移必须幂等");
+        assert!(!std::fs::read_to_string(store.index_path()).unwrap().contains("tabs:"));
+        assert_eq!(store.load()[0].text, *text, "迁移必须幂等");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 旧版多页存档必须合并成一份正文，旧 .md 文件清理，不丢内容。
+    #[test]
+    fn legacy_multi_page_migrates_into_single_body() {
+        let dir = std::env::temp_dir().join(format!("ds_pages_{}", new_id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = Store { dir: dir.clone() };
+        let mut n = Note::new("n1".to_owned(), crate::note::NoteColor::Gold, [10.0, 10.0]);
+        n.title = "采购".to_owned();
+        store.save(&[n]);
+
+        let yaml = std::fs::read_to_string(store.index_path()).unwrap();
+        let legacy = yaml.replacen(
+            "title: 采购",
+            "title: 采购\n  tabs:\n  - title: 采购\n  - title: 备选",
+            1,
+        );
+        std::fs::write(store.index_path(), legacy).unwrap();
+        std::fs::write(store.tab_md_path("n1", 0), "第一页内容").unwrap();
+        std::fs::write(store.tab_md_path("n1", 1), "第二页内容").unwrap();
+
+        let loaded = store.load();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].title, "采购");
+        assert_eq!(loaded[0].text, "第一页内容\n\n## 备选\n\n第二页内容");
+        assert!(!store.tab_md_path("n1", 0).exists());
+        assert!(!store.tab_md_path("n1", 1).exists());
+        assert!(store.md_path("n1").exists());
+        assert!(!std::fs::read_to_string(store.index_path()).unwrap().contains("tabs:"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回收站：移入 / 还原 / 彻底删除 / 7 天过期清理，元数据与正文都不丢。
+    #[test]
+    fn trash_roundtrip_restore_and_expiry() {
+        let dir = std::env::temp_dir().join(format!("ds_trash_{}", new_id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = Store { dir: dir.clone() };
+
+        let mut n = Note::new("n_trash".to_owned(), NoteColor::Gold, [120.0, 240.0]);
+        n.title = "周报草稿".to_owned();
+        n.text = "原有正文".to_owned();
+        n.locked = true;
+        n.touch();
+        store.save(&[n.clone()]);
+
+        store.move_to_trash(&n);
+        assert!(!store.md_path(&n.id).exists(), "移入回收站后 slips/ 正文应移走");
+        let items = store.load_trash();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].note.title, "周报草稿");
+        assert_eq!(items[0].note.text, "原有正文");
+        assert_eq!(items[0].note.pos, [120.0, 240.0]);
+        assert!(items[0].note.locked);
+        assert!(items[0].deleted_at > 0);
+        assert_eq!(store.purge_expired_trash(), 0, "刚删除不应被清理");
+
+        let restored = store.restore_from_trash(&n.id).expect("应能还原");
+        assert_eq!(restored.title, "周报草稿");
+        assert_eq!(restored.text, "原有正文");
+        assert_eq!(restored.pos, [120.0, 240.0]);
+        assert!(restored.locked);
+        assert!(store.md_path(&n.id).exists());
+        assert!(store.load_trash().is_empty());
+
+        // 模拟 7 天前的条目：过期扫描应清理。
+        store.move_to_trash(&n);
+        let yaml_path = store.trash_yaml_path(&n.id);
+        let yaml = std::fs::read_to_string(&yaml_path).unwrap();
+        let old = crate::note::now_sec() - super::TRASH_TTL_SECS - 10;
+        let aged = yaml
+            .lines()
+            .map(|line| {
+                if line.starts_with("deleted_at:") {
+                    format!("deleted_at: {old}")
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&yaml_path, aged).unwrap();
+        assert_eq!(store.purge_expired_trash(), 1, "超过 7 天应自动彻底删除");
+        assert!(store.load_trash().is_empty());
+        assert!(!store.trash_md_path(&n.id).exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

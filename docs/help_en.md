@@ -6,22 +6,23 @@ SliPin is a portable desktop sticky-note app for Windows 11 x64. Run the single 
 
 ## 1. Getting started
 
-- On first launch, SliPin creates one yellow note automatically, horizontally centered and positioned 61.8% down from the top of the screen, with a default font size of 18.
+- On first launch, SliPin creates one marigold note automatically, horizontally centered and positioned 61.8% down from the top of the screen, with a default font size of 18.
 - **Click the note to start editing**; the caret moves to the end automatically. Moving the pointer away saves your changes and returns to an uncluttered note surface.
-- On hover or while editing, a top toolbar appears (last modified, delete, settings, always on top, pin to desktop, hide content, close) along with a bottom formatting bar (H1/H2, bold, italic, font & size, color, checkbox, list, reminder, new page).
+- On hover or while editing, a top toolbar appears (last modified, delete, settings, always on top, pin to desktop, hide content, close) along with a bottom formatting bar (H1/H2, bold, italic, font & size, color, checkbox, list, reminder, new note).
 - Right-click a note at any time to open the full context menu. Even an empty note enters edit mode with a single click.
 
 ## 2. Working with notes
 
 - **New note**: press the global hotkey `Ctrl+Alt+N` from any application, or choose **New Note** from the context or tray menu.
 - **Move and resize**: drag the blank strip at the top of the note to move it; drag any edge or corner to resize. Both gestures work in display and edit modes.
-- **Pages**: right-click **Pages** to create, switch, rename, or close pages. Each page stores its own Markdown content. The `+` button in the bottom bar is equivalent to **New Page**.
-- **Colors and styling**: right-click **Note Color** to choose from Yellow `#FCE174`, Green `#B4E8C6`, Blue `#B0DBFA`, and Red `#FBC6B8`; body text defaults to pure black `#000000`. **Note Settings…** in the gear menu controls the font, font size, text color, paper color, opacity, width and height, and aspect-ratio lock, saved independently for each note.
+- **One body per note**: each note has a single Markdown body. Use **Rename Note…** in the right-click menu to change its title; the `+` button in the bottom bar creates a new note.
+- **Colors and styling**: right-click **Note Color** or press `Alt+C` to cycle through eight presets—eight equal-width swatches in two rows: top Marigold `#FBC641`, Tan `#B9956A`, Butter Yellow `#FFE8A3`, Teal `#2E8B84`; bottom Cobalt `#00489B`, Burgundy `#A62B43`, Mist Blue `#C6E1F4`, Lilac `#DED5F2`. **Note Settings…** in the gear menu shows all eight at the same size and font size and offers three coordinated text colors—pure black `#000000` (default), Indigo Ink `#23395B` (cool dark ink), and Ivory Ink `#FFF6E8` (warm light ink)—plus custom RGB. **Default** ink follows the paper tone (pure black on light paper, pure white `#FFFFFF` on dark Cobalt and Burgundy for legibility). Font, font size, paper color, opacity, width and height, and aspect-ratio lock are saved independently for each note.
 - **Show or hide content**: the slashed-eye button or `Ctrl+/` hides the text while keeping the note on screen; edit the note to restore it.
-- **Inline `@time` reminders (one unified system, per item)**: add `@HH:MM` (today, or tomorrow if that time has already passed), `@MM-DD HH:MM`, or `@YYYY-MM-DD HH:MM` anywhere in a line—typically at the end, for example `- [ ] Send the report @18:30`. You can set multiple reminders per note and per page; when one is due, the popup shows that exact line. Checking the item off (`- [x]`) or deleting the `@time` marker stops its reminder. The context menu displays the next reminder and the total count.
-- **Bell shortcut**: place the caret on the line you want to be reminded about, then click the bottom-bar bell or press `Ctrl+Shift+R`. **In 5 minutes / In 30 minutes / In 1 hour** appends the corresponding `@time` to that line; **Custom…** opens the calendar and hour/minute picker for any future date and time. The top row of the menu shows the current line's existing reminder and remaining time—click it to clear. Legacy page-level reminders are automatically migrated to a `- [ ] Reminder @time` line on first load.
-- **Search Notes**: press `Ctrl+F` or use the search box in **Note Settings…** to find text across the titles and bodies of all notes and pages.
+- **Inline `@time` reminders (one unified system, per item)**: add `@HH:MM` (today, or tomorrow if that time has already passed), `@MM-DD HH:MM`, or `@YYYY-MM-DD HH:MM` anywhere in a line—typically at the end, for example `- [ ] Send the report @18:30`. You can set multiple reminders per note; when one is due, the popup shows that exact line. Checking the item off (`- [x]`) or deleting the `@time` marker stops its reminder. The context menu displays the next reminder and the total count.
+- **Bell and Reminder List**: click the bottom-bar bell to open the **Reminder List**—a fixed 300 px wide vertical panel whose height adapts to its contents, docked 12 px beside the triggering note and automatically avoiding all visible notes (right → left → down → up). It gathers every inline `@time` reminder across all notes in due-time order. Choose **Jump** to open the exact note and line; choose **Clear** to remove that line's marker. At the bottom of the list you can quickly set **In 5 minutes / In 30 minutes / In 1 hour / Custom…** (or clear the reminder) for the line where your caret was. `Ctrl+Shift+R` also opens the reminder list and quick actions. Legacy reminders are automatically migrated to a `- [ ] Reminder @time` line on first load.
+- **Search Notes**: press `Ctrl+F` or use the search box in **Note Settings…** to find text across the titles and bodies of all notes.
 - **Note Workspaces**: the tray **Note Workspaces** menu holds four workspace snapshots for switching between entire sets of notes. Use **Add to Note Workspace** in the context menu to manage which notes belong to a workspace.
+- **Deleting and the Recycle Bin (7-day buffer)**: the toolbar trash button requires **clicking again within 3 seconds** to guard against stray clicks; **Delete This Note** in the context menu and `Ctrl+Shift+Del` move the note to the Recycle Bin in a single step. The note moves with its position, color, font size, pinned/topmost state, and body intact. A brief **Moved to Trash · View** toast appears, and the tray **Trash (N)** menu opens it at any time. Each entry fits on one row (checkbox, title, deletion time, days left); check one or more entries and use the single **Restore** / **Delete Permanently** button pair for individual or batch actions, plus **Select All** and **Empty Trash**. Expired entries are purged on startup and every 2 hours while running.
 
 ## 3. Pinning to the desktop and peeking
 
@@ -51,8 +52,8 @@ SliPin is a portable desktop sticky-note app for Windows 11 x64. Run the single 
 ## 5. Language and data
 
 - **Language**: choose **Language** in the gear menu to switch between Simplified Chinese and English instantly. The choice is saved to `settings.yaml`.
-- **Data files**: `slipin.yaml` (note metadata), `settings.yaml` (global settings), `hotkeys.yaml` (shortcut bindings), `scenes.yaml` (workspaces), and `slips/*.md` (plain Markdown note bodies).
-- **Moving to another PC**: copy the entire folder. To uninstall, delete the executable and those data files; if autostart is enabled, also remove the `SliPin` entry from the registry's `Run` key.
+- **Data files**: `slipin.yaml` (note metadata), `settings.yaml` (global settings), `hotkeys.yaml` (shortcut bindings), `scenes.yaml` (workspaces), `slips/*.md` (plain Markdown note bodies), and `trash/` (`<id>.md` body + `<id>.yaml` metadata and deletion timestamp).
+- **Moving to another PC**: copy the entire folder (include `trash/` to keep the Recycle Bin). To uninstall, delete the executable and those data files; if autostart is enabled, also remove the `SliPin` entry from the registry's `Run` key.
 - **Single instance**: launching SliPin again wakes the running instance instead of opening a second copy.
 - **Start with Windows**: available only in the system tray's context menu; writes to `HKCU\...\Run` for the current user.
 

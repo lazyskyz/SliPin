@@ -96,7 +96,7 @@ fn dialog_id() -> Id {
 }
 
 fn edit_id(note: &Note) -> Id {
-    Id::unique(("slipin_editor", note.id.as_str(), note.active_tab))
+    Id::unique(("slipin_editor", note.id.as_str()))
 }
 
 /// 读取当前编辑框的选区区间 [a,b)。无选区时退化为光标单点（与底部按钮同源）。
@@ -143,26 +143,67 @@ fn effective_binding(bindings: &KeyBindings, id: &str) -> Option<KeyBinding> {
     }
 }
 
+/// Windows 下 `Shift+Delete` 会被系统当作「永久删除」处理并清掉 Shift 修饰状态，
+/// egui-winit 还会把它翻译成 `Event::Cut` 并提前返回，导致 `Ctrl+Shift+Del` 收不到
+/// 完整的 `Ctrl+Shift` 修饰键。仅当绑定本身就是 Ctrl+Shift+Delete 时，从同一帧的
+/// 事件流里还原 Shift 意图：不带 Ctrl 的 `Shift+Delete` 仍是普通剪切。
+fn cut_maps_to_delete(b: &KeyBinding) -> bool {
+    b.key == "Delete" && b.ctrl && b.shift && !b.alt
+}
+
+/// 同一帧事件流里是否出现过 Ctrl+Shift（Windows 清掉 Shift 状态时的兜底依据）。
+fn ctrl_shift_seen_in_events(i: &egui::InputState) -> bool {
+    i.events.iter().any(|e| match e {
+        Event::Key {
+            key: Key::ShiftLeft | Key::ShiftRight,
+            pressed: true,
+            modifiers,
+            ..
+        } => modifiers.shift && modifiers.ctrl,
+        Event::ModifiersChanged(m) => m.shift && m.ctrl,
+        _ => false,
+    })
+}
+
 /// 数据驱动的按键命中：固定键位（编辑格式/记事本缩放）一律取默认绑定，
 /// 其余按动作 id 查当前改绑表，再判定。
 fn binding_hit(ctx: &Context, bindings: &KeyBindings, id: &str) -> bool {
     let Some(b) = effective_binding(bindings, id) else { return false };
     let Some(key) = Key::from_name(&b.key) else { return false };
     let pattern = binding_modifiers(&b);
-    ctx.input(|i| i.key_pressed(key) && i.modifiers.matches_exact(pattern))
+    ctx.input(|i| {
+        if cut_maps_to_delete(&b) {
+            // Windows 在按下 Delete 时清掉 Shift，因此 i.modifiers 只剩 Ctrl；
+            // 用事件流中的 Ctrl+Shift 记录还原真实按键意图，并兼容 Cut 事件翻译。
+            return i.modifiers.ctrl
+                && !i.modifiers.alt
+                && ctrl_shift_seen_in_events(i)
+                && (i.key_pressed(key)
+                    || i.events.iter().any(|e| matches!(e, Event::Cut)));
+        }
+        if !i.modifiers.matches_exact(pattern) {
+            return false;
+        }
+        i.key_pressed(key)
+    })
 }
 
-/// 快捷键命中后消费对应输入事件，避免编辑区把 Alt+C 的 "c" 当成正文输入。
-/// Windows 下 Alt+字母仍会投递 `Event::Text`，仅过滤 `Event::Key` 不够。
+/// 快捷键命中后消费对应输入事件，避免编辑区把 Alt+C 的 "c" 当成正文输入，
+/// 也避免被翻译成剪切的 Ctrl+Shift+Del 顺手剪掉选中文字。
 fn consume_binding(ctx: &Context, b: &KeyBinding) {
     let Some(key) = Key::from_name(&b.key) else { return };
     let pattern = binding_modifiers(&b);
     let ch = single_ascii_char(&b.key);
+    let consume_cut = cut_maps_to_delete(b);
     ctx.input_mut(|i| {
         let mods_match = i.modifiers.matches_exact(pattern);
+        let delete_mods_relaxed = consume_cut && i.modifiers.ctrl && !i.modifiers.alt;
         i.events.retain(|e| match e {
             Event::Key { key: k, pressed: true, modifiers, .. }
-                if *k == key && modifiers.matches_exact(pattern) => false,
+                if *k == key
+                    && (modifiers.matches_exact(pattern)
+                        || (consume_cut && modifiers.ctrl && !modifiers.alt)) => false,
+            Event::Cut if consume_cut && (mods_match || delete_mods_relaxed) => false,
             Event::Text(t)
                 if pattern.alt && mods_match && ch.is_some()
                     && t.chars().count() == 1
@@ -383,7 +424,7 @@ pub fn handle(ctx: &Context, note: &mut Note, actions: &mut Vec<NoteAction>) {
         actions.push(NoteAction::HideAll);
     }
     if hit!(ctx, bindings, "delete") {
-        actions.push(NoteAction::Delete(id.clone()));
+        actions.push(NoteAction::DeleteImmediate(id.clone()));
     }
     if hit!(ctx, bindings, "quit") {
         actions.push(NoteAction::Quit);
@@ -837,6 +878,77 @@ mod tests {
         });
         full.textures_delta.clear();
         assert!(hit);
+    }
+
+    #[test]
+    fn ctrl_shift_del_cut_event_hits_delete_and_preserves_shift_del_cut() {
+        use egui::RawInput;
+        let fire = |mods: Modifiers, with_cut: bool| {
+            let ctx = Context::default();
+            ctx.set_fonts(egui::FontDefinitions::empty());
+            let mut input = RawInput::default();
+            input.focused = true;
+            input.events.push(Event::ModifiersChanged(mods));
+            if with_cut {
+                // egui-winit 在 Windows 下把 Shift+Delete 转成 Event::Cut 并提前返回。
+                input.events.push(Event::Cut);
+            }
+            let bindings = KeyBindings::default();
+            let mut hit = false;
+            let mut remaining_cut = false;
+            let mut full = ctx.run_pass(input, |ctx| {
+                hit = hit!(ctx, bindings, "delete");
+                remaining_cut = ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Cut)));
+            });
+            full.textures_delta.clear();
+            (hit, remaining_cut)
+        };
+        let ctrl_shift = Modifiers {
+            ctrl: true, command: true, shift: true, ..Default::default()
+        };
+        let shift_only = Modifiers {
+            shift: true, ..Default::default()
+        };
+        assert_eq!(fire(ctrl_shift, true), (true, false), "Ctrl+Shift+Del 应命中并消费 Cut");
+        assert_eq!(fire(shift_only, true), (false, true), "Shift+Del 仍应保留剪切");
+        assert_eq!(fire(ctrl_shift, false), (false, false), "普通组合不应误触发");
+    }
+
+    #[test]
+    fn ctrl_shift_del_hits_when_windows_clears_shift_on_delete() {
+        // 真实 Windows 事件序列：按下 Delete 时系统清掉 Shift 修饰状态，
+        // i.modifiers 只剩 Ctrl，但同一帧事件仍保留 Shift 按下与 Ctrl+Shift 记录。
+        use egui::{Event, RawInput};
+        let ctx = Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        let ctrl = Modifiers { ctrl: true, command: true, ..Default::default() };
+        let ctrl_shift = Modifiers { ctrl: true, command: true, shift: true, ..Default::default() };
+        let mut input = RawInput::default();
+        input.focused = true;
+        input.events.push(Event::ModifiersChanged(ctrl));
+        input.events.push(Event::Key {
+            key: Key::ControlLeft, physical_key: None, pressed: true, repeat: false, modifiers: ctrl,
+        });
+        input.events.push(Event::ModifiersChanged(ctrl_shift));
+        input.events.push(Event::Key {
+            key: Key::ShiftLeft, physical_key: None, pressed: true, repeat: false, modifiers: ctrl_shift,
+        });
+        input.events.push(Event::ModifiersChanged(ctrl));
+        input.events.push(Event::Key {
+            key: Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers: ctrl,
+        });
+        let bindings = KeyBindings::default();
+        let mut hit = false;
+        let mut remaining_delete = false;
+        let mut full = ctx.run_pass(input, |ctx| {
+            hit = hit!(ctx, bindings, "delete");
+            remaining_delete = ctx.input(|i| i.events.iter().any(|e| matches!(
+                e, Event::Key { key: Key::Delete, pressed: true, .. }
+            )));
+        });
+        full.textures_delta.clear();
+        assert!(hit, "Shift 被 Windows 清掉后仍应命中 Ctrl+Shift+Del");
+        assert!(!remaining_delete, "命中的 Delete 按键应被消费，避免误删正文");
     }
 
     #[test]

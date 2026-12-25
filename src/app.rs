@@ -4,7 +4,7 @@
 //! 开一个独立原生窗口（单进程、单事件循环，状态无需 Arc<Mutex>）。
 //! 非 UI 工作（托盘命令、单实例唤醒、Win+D 守护、防抖保存）放在 `App::logic`。
 
-use crate::note::{self, Mode, Note, NoteColor, Tab};
+use crate::note::{self, Mode, Note, NoteColor};
 use crate::platform::win32;
 use crate::store::{self, Store, StyleDefaults};
 use crate::ui::{self, NoteAction};
@@ -19,6 +19,8 @@ const HUB_TITLE: &str = "SliPin::Hub";
 const GUARD_INTERVAL: Duration = Duration::from_millis(400);
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(700);
 const TICK: Duration = Duration::from_millis(150);
+/// 回收站过期扫描间隔：运行中每 2 小时清理一次 7 天前的条目。
+const TRASH_SWEEP_INTERVAL: Duration = Duration::from_secs(2 * 3600);
 /// 活动（未隐藏）便签数量上限；达到上限后新建入口只给托盘提示。
 const MAX_ACTIVE_NOTES: usize = 24;
 /// 全局文字缩放（Windows 记事本规则）：10%～500%，每格 10%，Ctrl+0 恢复 100%。
@@ -129,14 +131,24 @@ pub struct StickyApp {
     /// 活动便签达上限时的视图提示到期时间（None = 不显示）。用时刻而非 bool，
     /// 这样无需额外的关闭动作，几秒后自然收起。
     limit_notice_until: Option<Instant>,
-    /// 删除二次确认：待确认的便签 id + 首次点击时刻。3 秒内再点才真删。
+    /// 删除二次确认：待确认的便签 id + 首次点击时刻。3 秒内再点才移入回收站。
     pending_delete: Option<(String, Instant)>,
-    /// 「再点一次确认删除」提示的到期时间。
+    /// 「再点一次确认删除」/「已移到回收站 · 查看」提示的到期时间。
     delete_notice_until: Option<Instant>,
+    /// 删除提示独立视口的锚点（被删便签附近），避免便签删掉后提示一起消失。
+    delete_toast_pos: Option<[f32; 2]>,
+    /// 回收站条目（trash/，7 天缓冲后自动彻底删除）。
+    trash: Vec<store::TrashEntry>,
+    /// 回收站窗口状态（勾选项 + 贴靠位置；None = 关闭）。
+    trash_view: Option<ui::trash_view::TrashState>,
+    /// 上次扫描回收站过期条目的时刻。
+    last_trash_sweep: Instant,
     /// 自定义日期时间提醒选择器状态（None = 关闭）。
     custom_reminder: Option<crate::ui::reminder_view::CustomReminderState>,
+    /// 「提醒清单」汇总窗口状态（None = 关闭）。
+    reminder_list: Option<crate::ui::reminder_view::ReminderListState>,
     /// 已触发过的提醒，避免重复弹（便签 id、页索引、到期时刻、行号；页面级用 usize::MAX）。
-    fired_reminders: std::collections::HashSet<(String, usize, u64, usize)>,
+    fired_reminders: std::collections::HashSet<(String, u64, usize)>,
 }
 
 impl StickyApp {
@@ -214,6 +226,9 @@ impl StickyApp {
         if cleaned {
             store.save(&notes);
         }
+        // 回收站：启动时先清理超过 7 天的条目，再载入剩余条目。
+        let _ = store.purge_expired_trash();
+        let trash = store.load_trash();
         Self {
             store,
             notes,
@@ -250,7 +265,12 @@ impl StickyApp {
             limit_notice_until: None,
             pending_delete: None,
             delete_notice_until: None,
+            delete_toast_pos: None,
+            trash,
+            trash_view: None,
+            last_trash_sweep: Instant::now(),
             custom_reminder: None,
+            reminder_list: None,
             fired_reminders: std::collections::HashSet::new(),
         }
     }
@@ -344,6 +364,25 @@ impl StickyApp {
     }
 
     /// 统一执行动作，避免视口闭包里改动全局状态。
+    /// 把便签从活动列表移入回收站，并弹出「已移到回收站 · 查看」提示。
+    /// 位置、颜色、字号、锁定/置顶与正文由 store.move_to_trash 完整保留。
+    fn move_note_to_trash(&mut self, id: &str) {
+        self.pending_delete = None;
+        if let Some(idx) = self.notes.iter().position(|n| n.id == id) {
+            let now = Instant::now();
+            let note = self.notes.remove(idx);
+            self.store.move_to_trash(&note);
+            self.trash = self.store.load_trash();
+            self.delete_toast_pos = Some([
+                note.pos[0] + note.size[0] * 0.5 - 116.0,
+                note.pos[1] + note.size[1] * 0.5 - 26.0,
+            ]);
+            self.delete_notice_until = Some(now + Duration::from_secs(4));
+            self.mark_dirty();
+            self.rebuild_tray_menu();
+        }
+    }
+
     fn apply_actions(&mut self, actions: Vec<NoteAction>, ctx: &egui::Context) {
         for action in actions {
             match action {
@@ -364,7 +403,7 @@ impl StickyApp {
                         n.mode = Mode::Editor;
                         // 点一下黄块即光标激活：请求文本框焦点并把光标落到末尾。
                         // 用与 editor_view 相同的 Id，跨视口按 Id 生效。
-                        let edit_id = egui::Id::unique(("slipin_editor", id.as_str(), n.active_tab));
+                        let edit_id = egui::Id::unique(("slipin_editor", id.as_str()));
                         let end = n.text().chars().count();
                         let mut state = egui::widgets::text_edit::TextEditState::load(ctx, edit_id)
                             .unwrap_or_default();
@@ -394,7 +433,7 @@ impl StickyApp {
                         n.mode = if n.pointer_inside { Mode::Hover } else { Mode::Display };
                         n.touch();
                         // 鼠标离开窗口时也要放开键盘焦点，否则文字继续被隐藏的编辑框吃掉。
-                        let edit_id = egui::Id::unique(("slipin_editor", id.as_str(), n.active_tab));
+                        let edit_id = egui::Id::unique(("slipin_editor", id.as_str()));
                         ctx.memory_mut(|m| m.surrender_focus(edit_id));
                     }
                     self.mark_dirty();
@@ -476,7 +515,7 @@ impl StickyApp {
                         .notes
                         .last()
                         .map(|n| n.color)
-                        .unwrap_or(NoteColor::Yellow);
+                        .unwrap_or(NoteColor::Gold);
                     // 用所有可见且坐标有效的便签做碰撞检测找空位，避免新便签
                     // 与已有便签重叠（旧逻辑基于最后一张累加偏移，出屏后触发
                     // safe_pos(index%6) 取模撞车，导致完全重叠）。
@@ -502,26 +541,71 @@ impl StickyApp {
                     self.rebuild_tray_menu(); // 便签列表菜单要加入新便签
                 }
                 NoteAction::Delete(id) => {
-                    // 二次确认：3 秒内对同一便签再点一次才真删，避免误删。
+                    // 工具栏垃圾桶：3 秒内对同一便签再点一次才移入回收站，避免误触。
                     let now = Instant::now();
                     let confirmed = matches!(
                         self.pending_delete.as_ref(),
                         Some((pid, at)) if pid == &id && now.duration_since(*at) < Duration::from_secs(3)
                     );
                     if confirmed {
-                        self.pending_delete = None;
-                        self.store.delete_note_file(&id);
-                        self.notes.retain(|n| n.id != id);
-                        self.menu_target = None; // 菜单目标若被删则一并关闭
-                        self.gear_menu_target = None;
-                        self.mark_dirty();
-                        self.rebuild_tray_menu(); // 便签列表菜单要移除该便签
+                        self.dismiss_menus(ctx);
+                        self.move_note_to_trash(&id);
                     } else {
+                        let anchor = self.notes.iter().find(|n| n.id == id)
+                            .map(|n| n.pos)
+                            .unwrap_or_else(win32::cursor_pos);
                         self.pending_delete = Some((id, now));
-                        // 弹一条「再点一次确认」的提示，跟第一张可见便签走。
+                        self.delete_toast_pos = Some([anchor[0] + 90.0, anchor[1] + 140.0]);
+                        // 弹一条「再点一次确认」的提示。
                         self.delete_notice_until = Some(now + Duration::from_secs(3));
                         ctx.request_repaint();
                     }
+                }
+                NoteAction::DeleteImmediate(id) => {
+                    // 右键菜单 / 快捷键：单次触发即移入回收站，靠 7 天缓冲与提示兜底。
+                    self.dismiss_menus(ctx);
+                    self.move_note_to_trash(&id);
+                }
+                NoteAction::OpenTrash => {
+                    self.trash_view = Some(ui::trash_view::TrashState::new());
+                }
+                NoteAction::RestoreTrash(ids) => {
+                    let mut restored_any = false;
+                    for id in ids {
+                        if let Some(note) = self.store.restore_from_trash(&id) {
+                            if !self.notes.iter().any(|n| n.id == note.id) {
+                                self.notes.push(note);
+                                restored_any = true;
+                            }
+                        }
+                    }
+                    if restored_any {
+                        self.trash = self.store.load_trash();
+                        if let Some(st) = &mut self.trash_view {
+                            st.retain(&self.trash);
+                        }
+                        self.wake_front = true;
+                        self.mark_dirty();
+                        self.rebuild_tray_menu();
+                    }
+                }
+                NoteAction::PurgeTrash(ids) => {
+                    for id in ids {
+                        self.store.purge_trash_entry(&id);
+                    }
+                    self.trash = self.store.load_trash();
+                    if let Some(st) = &mut self.trash_view {
+                        st.retain(&self.trash);
+                    }
+                    self.rebuild_tray_menu();
+                }
+                NoteAction::ClearTrash => {
+                    self.store.clear_trash();
+                    self.trash.clear();
+                    if let Some(st) = &mut self.trash_view {
+                        st.selected.clear();
+                    }
+                    self.rebuild_tray_menu();
                 }
                 NoteAction::OpenMenu(id) => {
                     // 先关掉已有菜单，避免菜单开着再右键别处时旧视口残留。
@@ -563,45 +647,14 @@ impl StickyApp {
                     }
                     self.mark_dirty();
                 }
-                // ---- 标签页 ----
-                NoteAction::SwitchTab(id, idx) => {
+                // ---- 便签标题 ----
+                NoteAction::RenameNote(id, title) => {
                     if let Some(n) = self.note_mut(&id) {
-                        Self::flush_edit_rich(n);
-                        if idx < n.tabs.len() {
-                            n.active_tab = idx;
-                        }
-                    }
-                    self.mark_dirty();
-                }
-                NoteAction::RenameTab(id, idx, title) => {
-                    if let Some(n) = self.note_mut(&id) {
-                        if let Some(tab) = n.tabs.get_mut(idx) {
-                            tab.title = title;
-                        }
+                        n.title = title;
                         n.touch();
                     }
                     self.mark_dirty();
                     self.rebuild_tray_menu(); // 托盘「打开便签」列表显示标题
-                }
-                NoteAction::AddTab(id) => {
-                    if let Some(n) = self.note_mut(&id) {
-                        Self::flush_edit_rich(n);
-                        n.tabs.push(Tab::new("无标题"));
-                        n.active_tab = n.tabs.len() - 1;
-                        n.touch();
-                    }
-                    self.mark_dirty();
-                }
-                NoteAction::CloseTab(id, idx) => {
-                    if let Some(n) = self.note_mut(&id) {
-                        Self::flush_edit_rich(n);
-                        if n.tabs.len() > 1 && idx < n.tabs.len() {
-                            n.tabs.remove(idx);
-                            n.active_tab = n.active_tab.min(n.tabs.len() - 1);
-                            n.touch();
-                        }
-                    }
-                    self.mark_dirty();
                 }
                 // ---- 行内提醒：统一写入光标所在行的 `@时间` ----
                 NoteAction::SetLineReminder(id, line, when) => {
@@ -609,21 +662,53 @@ impl StickyApp {
                     let marker = when.map(|due| crate::reminder::format_due_marker(due, now));
                     if let Some(n) = self.note_mut(&id) {
                         let new_text = crate::reminder::apply_line_marker(
-                            &n.tab().text, line, marker.as_deref(), now,
+                            n.text(), line, marker.as_deref(), now,
                         );
-                        if new_text != n.tab().text {
+                        if new_text != n.text() {
                             *n.text_mut() = new_text;
                             n.edit_rich = None;
                             n.touch();
                             self.mark_dirty();
                         }
                     }
-                    self.fired_reminders.retain(|(nid, _, _, l)| !(nid == &id && *l == line));
+                    self.fired_reminders.retain(|(nid, _, l)| !(nid == &id && *l == line));
                 }
                 NoteAction::OpenCustomReminder(id, line) => {
                     self.custom_reminder = Some(
                         crate::ui::reminder_view::CustomReminderState::new(id, line),
                     );
+                }
+                NoteAction::OpenReminderList(id, line) => {
+                    self.reminder_list = Some(
+                        crate::ui::reminder_view::ReminderListState::new(id, line),
+                    );
+                }
+                NoteAction::FocusReminder(id, line) => {
+                    if let Some(n) = self.note_mut(&id) {
+                        Self::flush_edit_rich(n);
+                        n.hidden = false;
+                        n.needs_geometry = true;
+                        n.edit_rich = None;
+                        n.mode = Mode::Editor;
+                        ui::editor_view::queue_editor_jump(ctx, &id, line);
+                        ui::editor_view::queue_editor_focus(ctx, &id);
+                        self.wake_front = true;
+                    }
+                }
+                NoteAction::ClearLineReminder(id, line) => {
+                    let now = note::now_sec();
+                    if let Some(n) = self.note_mut(&id) {
+                        let new_text = crate::reminder::apply_line_marker(
+                            n.text(), line, None, now,
+                        );
+                        if new_text != n.text() {
+                            *n.text_mut() = new_text;
+                            n.edit_rich = None;
+                            n.touch();
+                            self.mark_dirty();
+                        }
+                    }
+                    self.fired_reminders.retain(|(nid, _, l)| !(nid == &id && *l == line));
                 }
                 // ---- 编辑辅助 ----
                 NoteAction::FontZoom(steps) => {
@@ -664,7 +749,7 @@ impl StickyApp {
                             *n.text_mut() = store::normalize_ordered_lists(&styled);
                             n.mode = if n.pointer_inside { Mode::Hover } else { Mode::Display };
                             let edit_id =
-                                egui::Id::unique(("slipin_editor", id.as_str(), n.active_tab));
+                                egui::Id::unique(("slipin_editor", id.as_str()));
                             ctx.memory_mut(|m| m.surrender_focus(edit_id));
                             n.touch();
                         }
@@ -753,18 +838,6 @@ impl StickyApp {
                         self.mark_dirty();
                     }
                 }
-                NoteAction::FocusTab(id, tab_idx) => {
-                    if let Some(n) = self.note_mut(&id) {
-                        n.hidden = false;
-                        n.needs_geometry = true;
-                        n.mode = Mode::Display;
-                        if tab_idx < n.tabs.len() {
-                            n.active_tab = tab_idx;
-                        }
-                        self.wake_front = true;
-                        self.mark_dirty();
-                    }
-                }
                 NoteAction::ToggleNoteInScene(id, idx) => {
                     // 先取快照再放开 notes 借用，避免与 scenes.groups 的可变借用冲突。
                     let item = self.notes.iter().find(|n| n.id == id)
@@ -794,8 +867,12 @@ impl StickyApp {
             self.autostart,
             &self.scenes,
             &self.notes,
+            self.trash.len(),
         );
         self.tray.set_menu(Some(Box::new(menu)));
+        // 语言切换也会调用本方法：托盘提示必须随语言同步更新，
+        // 否则英文界面下悬停托盘仍显示中文「SliPin - 桌面便签」。
+        let _ = self.tray.set_tooltip(Some(crate::i18n::t("SliPin - 桌面便签")));
         self.autostart_item = auto_item;
     }
 }
@@ -827,6 +904,7 @@ impl eframe::App for StickyApp {
                     .pending
                     .push(NoteAction::Autostart(!self.autostart)),
                 "scene:manage" => self.pending.push(NoteAction::OpenSceneManager),
+                "trash" => self.pending.push(NoteAction::OpenTrash),
                 "quit" => self.pending.push(NoteAction::Quit),
                 _ => {
                     // 动态 id：scene:open:N / note:show:<id>
@@ -952,15 +1030,13 @@ impl eframe::App for StickyApp {
         // 5) 提醒检查：统一由行内 `@时间` 触发，到期弹一次托盘通知。
         let current = note::now_sec();
         for n in &self.notes {
-            for (ti, tab) in n.tabs.iter().enumerate() {
-                for item in crate::reminder::parse_inline_reminders(&tab.text, current) {
-                    if current >= item.due {
-                        let key = (n.id.clone(), ti, item.due, item.line);
-                        if !self.fired_reminders.contains(&key) {
-                            self.fired_reminders.insert(key);
-                            let title = crate::i18n::fmt("便签提醒：{}", &[&tab.title]);
-                            win32::show_tray_notification(&title, &item.text);
-                        }
+            for item in crate::reminder::parse_inline_reminders(n.text(), current) {
+                if current >= item.due {
+                    let key = (n.id.clone(), item.due, item.line);
+                    if !self.fired_reminders.contains(&key) {
+                        self.fired_reminders.insert(key);
+                        let title = crate::i18n::fmt("便签提醒：{}", &[&n.title]);
+                        win32::show_tray_notification(&title, &item.text);
                     }
                 }
             }
@@ -976,7 +1052,19 @@ impl eframe::App for StickyApp {
         if let Some(until) = self.delete_notice_until {
             if now >= until {
                 self.delete_notice_until = None;
+                self.delete_toast_pos = None;
                 self.pending_delete = None;
+            }
+        }
+        // 5d) 回收站过期扫描：运行中每 2 小时清理一次 7 天前的条目。
+        if now.duration_since(self.last_trash_sweep) >= TRASH_SWEEP_INTERVAL {
+            self.last_trash_sweep = now;
+            if self.store.purge_expired_trash() > 0 {
+                self.trash = self.store.load_trash();
+                if let Some(st) = &mut self.trash_view {
+                    st.retain(&self.trash);
+                }
+                self.rebuild_tray_menu();
             }
         }
 
@@ -1003,7 +1091,6 @@ impl eframe::App for StickyApp {
         // 提示只画一次：跟第一张可见便签的视口走，避免每张便签都弹一个。
         // Instant 是 Copy，先取值再借用 note，避开借用冲突。
         let limit_notice = self.limit_notice_until;
-        let delete_notice = self.delete_notice_until;
         let mut notice_drawn = false;
         for i in 0..total {
             if self.notes[i].hidden {
@@ -1019,22 +1106,11 @@ impl eframe::App for StickyApp {
             // 丢了就补裁——覆盖"winit 刚改完、region 刚被弄坏"的那一帧。
             win32::heal_top_line(win32::find_window(&note.window_title()));
             let vid = ViewportId::from_hash_of(&note.id);
-            let notice_kind = if !notice_drawn && delete_notice.is_some() {
-                1u8 // 删除确认提示
-            } else if !notice_drawn && limit_notice.is_some() {
-                2u8 // 上限提示
-            } else {
-                0
-            };
+            let show_limit_notice = !notice_drawn && limit_notice.is_some();
             let mut one = ctx.show_viewport_immediate(vid, builder, |vui, _class| {
                 let mut a = Vec::new();
                 ui::note_view::render_note(vui, note, i, total, font_scale, auto_height_enabled, &mut a);
-                if notice_kind > 0 {
-                    let (text, size) = if notice_kind == 1 {
-                        (crate::i18n::t("3 秒内再点一次删除以确认"), 18.0)
-                    } else {
-                        ("Less is more.", 18.0)
-                    };
+                if show_limit_notice {
                     egui::Window::new("notice")
                         .title_bar(false)
                         .resizable(false)
@@ -1049,14 +1125,14 @@ impl eframe::App for StickyApp {
                         .show(vui.ctx(), |ui| {
                             ui.colored_label(
                                 egui::Color32::from_rgb(120, 86, 20),
-                                RichText::new(text).size(size).strong(),
+                                RichText::new("Less is more.").size(18.0).strong(),
                             );
                         });
                 }
                 a
             });
             actions.append(&mut one);
-            if notice_kind > 0 {
+            if show_limit_notice {
                 notice_drawn = true;
             }
         }
@@ -1119,6 +1195,9 @@ impl eframe::App for StickyApp {
                         .title_bar(false)
                         .resizable(false)
                         .collapsible(false)
+                        // 白卡必须铺满 340px 视口：若宽度随内容收缩，右侧会露出一条
+                        // 透明/灰底竖条（340 - 内容宽 - 左右内边距）。
+                        .min_width(324.0)
                         .anchor(egui::Align2::LEFT_TOP, Vec2::ZERO)
                         // 全局关掉 button_frame 后按钮不再自带 margin，文字会紧贴视口
                         // 左边缘（截图里"编辑内容…"出界）。这里给菜单内容整体补一圈
@@ -1224,24 +1303,32 @@ impl eframe::App for StickyApp {
                                 .inner_margin(egui::Margin::symmetric(8, 6)),
                         )
                         .show(&vctx, |ui| {
-                            if ui.button(crate::i18n::t("便签设置…")).clicked() {
+                            // 整行等宽命中区：短标签（语言 / 关于…）若只贴合文字宽度，
+                            // 点行内右侧空白会没反应，与标准菜单习惯不符。
+                            let row = |ui: &mut egui::Ui, label: &'static str| {
+                                ui.add_sized(
+                                    [204.0, 24.0],
+                                    egui::Button::new(crate::i18n::t(label)),
+                                )
+                            };
+                            if row(ui, "便签设置…").clicked() {
                                 gear_actions.push(NoteAction::OpenSettings(target_id.clone()));
                                 close = true;
                             }
-                            if ui.button(crate::i18n::t("快捷键设置…")).clicked() {
+                            if row(ui, "快捷键设置…").clicked() {
                                 gear_actions.push(NoteAction::OpenShortcuts);
                                 close = true;
                             }
-                            if ui.button(crate::i18n::t("语言")).clicked() {
+                            if row(ui, "语言").clicked() {
                                 open_lang_at = Some([mx, my]);
                                 close = true;
                             }
                             ui.separator();
-                            if ui.button(crate::i18n::t("使用说明…")).clicked() {
+                            if row(ui, "使用说明…").clicked() {
                                 gear_actions.push(NoteAction::OpenHelp);
                                 close = true;
                             }
-                            if ui.button(crate::i18n::t("关于…")).clicked() {
+                            if row(ui, "关于…").clicked() {
                                 gear_actions.push(NoteAction::OpenAbout);
                                 close = true;
                             }
@@ -1402,8 +1489,8 @@ impl eframe::App for StickyApp {
             let mut dw = 0.0_f32;
             let mut dh = 0.0_f32;
             if self.about_open {
-                dw = dw.max(340.0);
-                dh = dh.max(200.0);
+                dw = dw.max(360.0);
+                dh = dh.max(300.0);
             }
             if self.help_open {
                 dw = dw.max(580.0);
@@ -1489,20 +1576,18 @@ impl eframe::App for StickyApp {
                             let _ = q;
                             let needle = finder_query.to_lowercase();
                             for n in notes.iter() {
-                                for (ti, tab) in n.tabs.iter().enumerate() {
-                                    let hit = needle.is_empty()
-                                        || tab.text.to_lowercase().contains(&needle)
-                                        || tab.title.to_lowercase().contains(&needle);
-                                    if !hit { continue; }
-                                    w.separator();
-                                    let preview: String = tab.text.lines().take(3).collect::<Vec<_>>().join(" | ");
-                                    let title = format!("{} / {}", n.tab().title, tab.title);
-                                    let clicked = w.link(RichText::new(&title).strong()).clicked();
-                                    w.label(RichText::new(preview).small().weak());
-                                    if clicked {
-                                        a.push(NoteAction::FocusTab(n.id.clone(), ti));
-                                        result_clicked = true;
-                                    }
+                                let hit = needle.is_empty()
+                                    || n.text.to_lowercase().contains(&needle)
+                                    || n.title.to_lowercase().contains(&needle);
+                                if !hit { continue; }
+                                w.separator();
+                                let preview: String = n.text.lines().take(3).collect::<Vec<_>>().join(" | ");
+                                let title = n.title.clone();
+                                let clicked = w.link(RichText::new(&title).strong()).clicked();
+                                w.label(RichText::new(preview).small().weak());
+                                if clicked {
+                                    a.push(NoteAction::ShowNote(n.id.clone()));
+                                    result_clicked = true;
                                 }
                             }
                         });
@@ -1539,7 +1624,7 @@ impl eframe::App for StickyApp {
                     }
                 }
 
-                // 「关于」窗口。
+                // 「关于」窗口（B · 居中极简式）。
                 if about_open {
                     let mut close_about = false;
                     let resp = egui::Window::new(crate::i18n::t("关于 SliPin"))
@@ -1548,31 +1633,10 @@ impl eframe::App for StickyApp {
                         .frame(ui::dialog_window_frame(vctx))
                         .title_frame(ui::dialog_title_frame(vctx))
                         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                        .default_width(320.0)
+                        .default_size([360.0, 300.0])
                         .open(&mut about_open)
                         .show(vctx, |w| {
-                            w.vertical(|w| {
-                                w.label(RichText::new(crate::i18n::SLOGAN).strong());
-                                w.label(RichText::new(crate::i18n::fmt(
-                                    "贴桌面的便携便签 · 版本 {}",
-                                    &[&env!("CARGO_PKG_VERSION")],
-                                )).small());
-                                w.separator();
-                                w.label(RichText::new(crate::i18n::t("Markdown 编辑 · 四色便签 · 置顶 / 钉到桌面")).small());
-                                w.label(RichText::new(crate::i18n::t("数据保存在 exe 同目录，可随 U 盘携带")).small());
-                                w.separator();
-                                w.horizontal(|w| {
-                                    w.label(RichText::new(crate::i18n::t("作者")).small());
-                                    w.hyperlink_to("lazyskyz", "https://github.com/lazyskyz");
-                                });
-                                w.hyperlink_to("github.com/lazyskyz/SliPin", "https://github.com/lazyskyz/SliPin");
-                                w.label(RichText::new(crate::i18n::t("开源许可：MIT")).small());
-                                w.separator();
-                                if w.button(crate::i18n::t("使用说明")).clicked() {
-                                    close_about = true;
-                                    a.push(NoteAction::OpenHelp);
-                                }
-                            });
+                            close_about = crate::ui::about_view::show(w, &mut a);
                         });
                     if close_about {
                         about_open = false;
@@ -1592,7 +1656,8 @@ impl eframe::App for StickyApp {
                         .frame(ui::dialog_window_frame(vctx))
                         .title_frame(ui::dialog_title_frame(vctx))
                         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                        .default_width(300.0)
+                        .default_width(296.0)
+                        .max_width(320.0)
                         .open(&mut custom_open)
                         .show(vctx, |w| {
                             if ui::reminder_view::show(w, st, &mut a) {
@@ -1684,6 +1749,320 @@ impl eframe::App for StickyApp {
             }
         }
 
+        // 「提醒清单」独立视口：宽 300 固定、高度随内容自适应，
+        // 贴靠触发便签外侧 12px 并避让所有可见便签，不再屏幕居中。
+        let list_vid = ViewportId::from_hash_of("slipin_reminder_list");
+        if let Some(mut st) = self.reminder_list.clone() {
+            let screen = win32::virtual_screen();
+            let anchor = self.notes.iter().find(|n| n.id == st.owner).map(|n| (n.pos, n.size));
+            let est_h = crate::ui::reminder_view::estimate_list_height(&self.notes);
+            let pos = anchor.map_or_else(
+                || {
+                    let [sx, sy, sw, sh] = screen;
+                    [
+                        sx + (sw - crate::ui::reminder_view::LIST_WIDTH) * 0.5,
+                        sy + (sh - est_h) * 0.5,
+                    ]
+                },
+                |(p, s)| crate::ui::reminder_view::list_position(
+                    p, s, [crate::ui::reminder_view::LIST_WIDTH, est_h], &self.notes, screen,
+                ),
+            );
+            if st.last_pos != Some(pos) {
+                ctx.send_viewport_cmd_to(
+                    list_vid,
+                    ViewportCommand::OuterPosition(Pos2::new(pos[0], pos[1])),
+                );
+                st.last_pos = Some(pos);
+            }
+            let builder = ViewportBuilder::default()
+                .with_title(crate::i18n::t("提醒清单"))
+                .with_decorations(false)
+                .with_resizable(false)
+                .with_transparent(true)
+                .with_active(true)
+                .with_taskbar(false)
+                .with_window_level(WindowLevel::AlwaysOnTop)
+                .with_position(Pos2::new(pos[0], pos[1]))
+                .with_inner_size(Vec2::new(crate::ui::reminder_view::LIST_WIDTH, est_h));
+
+            let mut list_open = true;
+            let mut final_h = est_h;
+            let notes = &mut self.notes;
+            let mut list_actions = ctx.show_viewport_immediate(list_vid, builder, |vui, _class| {
+                let mut a: Vec<NoteAction> = Vec::new();
+                let vctx = vui.ctx();
+                if vui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    list_open = false;
+                }
+                let backdrop = vui.interact(
+                    vui.available_rect_before_wrap(),
+                    egui::Id::unique("slipin_reminder_list_backdrop"),
+                    egui::Sense::click(),
+                );
+                if backdrop.clicked() {
+                    list_open = false;
+                }
+                let mut content_h = 0.0_f32;
+                let mut win_open = list_open;
+                {
+                    let win = egui::Window::new("reminder_list_panel")
+                        .title_bar(false)
+                        .resizable(false)
+                        .collapsible(false)
+                        .anchor(egui::Align2::LEFT_TOP, Vec2::ZERO)
+                        .frame(
+                            egui::Frame::NONE
+                                .fill(egui::Color32::WHITE)
+                                .corner_radius(egui::CornerRadius::same(10))
+                                .inner_margin(egui::Margin::symmetric(
+                                    crate::ui::reminder_view::LIST_MARGIN_X as i8,
+                                    crate::ui::reminder_view::LIST_MARGIN_Y as i8,
+                                )),
+                        )
+                        .open(&mut win_open);
+                    let actions_before = a.len();
+                    win.show(vctx, |ui| {
+                        if crate::ui::reminder_view::show_list(ui, notes, &st, &mut a) {
+                            list_open = false;
+                        }
+                        content_h = ui.min_rect().height();
+                    });
+                    if a.len() > actions_before {
+                        list_open = false;
+                    }
+                }
+                if content_h > 0.0 {
+                    let target = (content_h
+                        + crate::ui::reminder_view::LIST_MARGIN_Y * 2.0
+                        + 4.0)
+                        .ceil();
+                    let cur = vctx
+                        .input(|i| i.viewport().inner_rect.map(|r| r.height()).unwrap_or(0.0));
+                    if (cur - target).abs() > 3.0 {
+                        vctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+                            crate::ui::reminder_view::LIST_WIDTH,
+                            target,
+                        )));
+                    }
+                    final_h = target;
+                }
+                a
+            });
+            actions.append(&mut list_actions);
+            if !list_open {
+                self.reminder_list = None;
+                ctx.send_viewport_cmd_to(list_vid, ViewportCommand::Close);
+            } else {
+                // 视口高度按内容收紧后，按真实高度重算贴靠位置（清单在锚点上方时尤其重要）。
+                if (final_h - est_h).abs() > 3.0 {
+                    if let Some((p, s)) = anchor {
+                        let np = crate::ui::reminder_view::list_position(
+                            p, s, [crate::ui::reminder_view::LIST_WIDTH, final_h], &self.notes, screen,
+                        );
+                        if st.last_pos != Some(np) {
+                            ctx.send_viewport_cmd_to(
+                                list_vid,
+                                ViewportCommand::OuterPosition(Pos2::new(np[0], np[1])),
+                            );
+                            st.last_pos = Some(np);
+                        }
+                    }
+                }
+                self.reminder_list = Some(st);
+            }
+        }
+
+        // 「回收站」独立视口：固定 340 宽、高度随条目自适应，
+        // 贴靠第一张可见便签外侧并避让其它便签（与提醒清单同款贴靠算法）。
+        let trash_vid = ViewportId::from_hash_of("slipin_trash");
+        if let Some(mut st) = self.trash_view.clone() {
+            let screen = win32::virtual_screen();
+            let anchor = self.notes.iter().find(|n| !n.hidden).map(|n| (n.pos, n.size));
+            let est_h = ui::trash_view::estimate_height(&self.trash);
+            let pos = anchor.map_or_else(
+                || {
+                    let [sx, sy, sw, sh] = screen;
+                    [
+                        sx + (sw - ui::trash_view::TRASH_WIDTH) * 0.5,
+                        sy + (sh - est_h) * 0.5,
+                    ]
+                },
+                |(p, s)| crate::ui::reminder_view::list_position(
+                    p, s, [ui::trash_view::TRASH_WIDTH, est_h], &self.notes, screen,
+                ),
+            );
+            if st.last_pos != Some(pos) {
+                ctx.send_viewport_cmd_to(
+                    trash_vid,
+                    ViewportCommand::OuterPosition(Pos2::new(pos[0], pos[1])),
+                );
+                st.last_pos = Some(pos);
+            }
+            let builder = ViewportBuilder::default()
+                .with_title(crate::i18n::t("回收站"))
+                .with_decorations(false)
+                .with_resizable(false)
+                .with_transparent(true)
+                .with_active(true)
+                .with_taskbar(false)
+                .with_window_level(WindowLevel::AlwaysOnTop)
+                .with_position(Pos2::new(pos[0], pos[1]))
+                .with_inner_size(Vec2::new(ui::trash_view::TRASH_WIDTH, est_h));
+
+            let mut trash_open = true;
+            let mut final_h = est_h;
+            let mut trash_actions = ctx.show_viewport_immediate(trash_vid, builder, |vui, _class| {
+                let mut a: Vec<NoteAction> = Vec::new();
+                let vctx = vui.ctx();
+                if vui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    trash_open = false;
+                }
+                let backdrop = vui.interact(
+                    vui.available_rect_before_wrap(),
+                    egui::Id::unique("slipin_trash_backdrop"),
+                    egui::Sense::click(),
+                );
+                if backdrop.clicked() {
+                    trash_open = false;
+                }
+                let mut content_h = 0.0_f32;
+                let mut win_open = trash_open;
+                {
+                    let win = egui::Window::new("trash_panel")
+                        .title_bar(false)
+                        .resizable(false)
+                        .collapsible(false)
+                        .anchor(egui::Align2::LEFT_TOP, Vec2::ZERO)
+                        .frame(
+                            egui::Frame::NONE
+                                .fill(egui::Color32::WHITE)
+                                .corner_radius(egui::CornerRadius::same(10))
+                                .inner_margin(egui::Margin::symmetric(
+                                    ui::trash_view::TRASH_MARGIN_X as i8,
+                                    ui::trash_view::TRASH_MARGIN_Y as i8,
+                                )),
+                        )
+                        .open(&mut win_open);
+                    win.show(vctx, |ui| {
+                        if ui::trash_view::show(ui, &self.trash, &mut st, &mut a) {
+                            trash_open = false;
+                        }
+                        content_h = ui.min_rect().height();
+                    });
+                }
+                if content_h > 0.0 {
+                    let target = (content_h
+                        + ui::trash_view::TRASH_MARGIN_Y * 2.0
+                        + 4.0)
+                        .ceil();
+                    let cur = vctx
+                        .input(|i| i.viewport().inner_rect.map(|r| r.height()).unwrap_or(0.0));
+                    if (cur - target).abs() > 3.0 {
+                        vctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+                            ui::trash_view::TRASH_WIDTH,
+                            target,
+                        )));
+                    }
+                    final_h = target;
+                }
+                a
+            });
+            actions.append(&mut trash_actions);
+            if !trash_open {
+                self.trash_view = None;
+                ctx.send_viewport_cmd_to(trash_vid, ViewportCommand::Close);
+            } else {
+                if (final_h - est_h).abs() > 3.0 {
+                    if let Some((p, s)) = anchor {
+                        let np = crate::ui::reminder_view::list_position(
+                            p, s,
+                            [ui::trash_view::TRASH_WIDTH, final_h],
+                            &self.notes, screen,
+                        );
+                        if st.last_pos != Some(np) {
+                            ctx.send_viewport_cmd_to(
+                                trash_vid,
+                                ViewportCommand::OuterPosition(Pos2::new(np[0], np[1])),
+                            );
+                            st.last_pos = Some(np);
+                        }
+                    }
+                }
+                self.trash_view = Some(st);
+            }
+        }
+
+        // 「删除确认 / 已移到回收站」独立提示视口：不随被删便签一起消失。
+        let toast_vid = ViewportId::from_hash_of("slipin_delete_toast");
+        if let Some(until) = self.delete_notice_until {
+            let [sx, sy, sw, sh] = win32::virtual_screen();
+            let anchor = self.delete_toast_pos.unwrap_or([sx + sw * 0.5 - 116.0, sy + sh * 0.5 - 26.0]);
+            let px = anchor[0].clamp(sx + 8.0, sx + sw - 240.0);
+            let py = anchor[1].clamp(sy + 8.0, sy + sh - 64.0);
+            let builder = ViewportBuilder::default()
+                .with_title(crate::i18n::t("提示"))
+                .with_decorations(false)
+                .with_resizable(false)
+                .with_transparent(true)
+                .with_active(true)
+                .with_taskbar(false)
+                .with_window_level(WindowLevel::AlwaysOnTop)
+                .with_position(Pos2::new(px, py))
+                .with_inner_size(Vec2::new(232.0, 52.0));
+
+            let mut view_trash = false;
+            let pending = self.pending_delete.is_some();
+            let mut toast_actions = ctx.show_viewport_immediate(toast_vid, builder, |vui, _class| {
+                let mut a = Vec::new();
+                egui::Window::new("delete_toast_panel")
+                    .title_bar(false)
+                    .resizable(false)
+                    .collapsible(false)
+                    .anchor(egui::Align2::LEFT_TOP, Vec2::ZERO)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(egui::Color32::from_rgb(255, 250, 232))
+                            .corner_radius(egui::CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(14, 12)),
+                    )
+                    .show(vui.ctx(), |ui| {
+                        if pending {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(120, 86, 20),
+                                RichText::new(crate::i18n::t("3 秒内再点一次删除以确认"))
+                                    .size(14.0)
+                                    .strong(),
+                            );
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(10.0, 0.0);
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(120, 86, 20),
+                                    RichText::new(crate::i18n::t("已移到回收站")).size(14.0).strong(),
+                                );
+                                if ui.small_button(crate::i18n::t("查看")).clicked() {
+                                    view_trash = true;
+                                }
+                            });
+                        }
+                    });
+                if view_trash {
+                    a.push(NoteAction::OpenTrash);
+                }
+                a
+            });
+            actions.append(&mut toast_actions);
+            if view_trash || Instant::now() >= until {
+                self.delete_notice_until = None;
+                self.delete_toast_pos = None;
+                if view_trash {
+                    self.pending_delete = None;
+                }
+                ctx.send_viewport_cmd_to(toast_vid, ViewportCommand::Close);
+            }
+        }
+
         self.apply_actions(actions, &ctx);
     }
 }
@@ -1733,6 +2112,7 @@ pub fn build_tray_menu(
     autostart: bool,
     scenes: &crate::scene::SceneConfig,
     notes: &[Note],
+    trash_count: usize,
 ) -> (Menu, CheckMenuItem) {
     use tray_icon::menu::Submenu;
 
@@ -1771,7 +2151,7 @@ pub fn build_tray_menu(
     let notes_sub = Submenu::with_id("notes_root", crate::i18n::t("打开便签"), true);
     let mut note_items: Vec<MenuItem> = Vec::new();
     for n in notes {
-        let label = format!("{} — {}", n.tab().title, n.summary());
+        let label = format!("{} — {}", n.title, n.summary());
         note_items.push(MenuItem::with_id(format!("note:show:{}", n.id), label, true, None));
     }
     if note_items.is_empty() {
@@ -1781,6 +2161,12 @@ pub fn build_tray_menu(
         note_items.iter().map(|x| x as &dyn tray_icon::menu::IsMenuItem).collect();
     let _ = notes_sub.append_items(&note_refs);
 
+    let trash_item = MenuItem::with_id(
+        "trash",
+        crate::i18n::fmt("回收站 ({})", &[&trash_count]),
+        true,
+        None,
+    );
     let auto_item = CheckMenuItem::with_id("autostart", crate::i18n::t("开机自动启动"), true, autostart, None);
     let quit_item = MenuItem::with_id("quit", crate::i18n::t("退出"), true, None);
     let sep1 = PredefinedMenuItem::separator();
@@ -1792,6 +2178,7 @@ pub fn build_tray_menu(
         &sep1,
         &scene_sub,
         &notes_sub,
+        &trash_item,
         &sep2,
         &auto_item,
         &quit_item,

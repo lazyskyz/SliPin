@@ -169,7 +169,7 @@ mod tests {
         notes[0].size = [500.0, 400.0];
         let snap = vec![SceneItem {
             id: "a".to_owned(),
-            color: NoteColor::Red,
+            color: NoteColor::Purple,
             pos: [50.0, 60.0],
             size: [300.0, 200.0],
             locked: true,
@@ -177,7 +177,7 @@ mod tests {
         }];
         let count = apply(&mut notes, &snap);
         assert_eq!(count, 1);
-        assert_eq!(notes[0].color, NoteColor::Red);
+        assert_eq!(notes[0].color, NoteColor::Purple);
         assert_eq!(notes[0].pos, [50.0, 60.0]);
         assert_eq!(notes[0].size, [300.0, 200.0]);
         assert!(notes[0].locked);
@@ -224,7 +224,7 @@ mod tests {
             let m = note(&format!("m{i}"), NoteColor::Yellow, [0.0, 0.0], false, false);
             group.items.push(SceneItem::from_note(&m));
         }
-        let extra = SceneItem::from_note(&note("extra", NoteColor::Red, [0.0, 0.0], false, false));
+        let extra = SceneItem::from_note(&note("extra", NoteColor::Purple, [0.0, 0.0], false, false));
         assert!(!toggle_item_in_group(&mut group, &extra));
         assert_eq!(group.items.len(), MAX_SCENE_ITEMS);
 

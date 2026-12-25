@@ -1,6 +1,7 @@
 //! UI 层：每张便签 = 一个 eframe 原生视口（viewport）。
 //! 展示态平时零工具栏，鼠标悬停浮出顶部工具条；编辑态再加底部格式栏。
 
+pub mod about_view;
 pub mod editor_view;
 pub mod fonts;
 pub mod help_view;
@@ -15,6 +16,7 @@ pub mod rich_edit;
 pub mod scene_view;
 pub mod settings_view;
 pub mod table_edit;
+pub mod trash_view;
 
 use crate::note::NoteColor;
 
@@ -73,28 +75,38 @@ pub enum NoteAction {
     SetColor(String, NoteColor),
     /// 新建便签。
     New,
-    /// 删除便签（同时删除 .md）。
+    /// 删除便签（工具栏垃圾桶入口：3 秒内连点确认后移入回收站，7 天后自动彻底删除）。
     Delete(String),
+    /// 删除便签（右键菜单 / 快捷键入口：单次触发即移入回收站，7 天后自动彻底删除）。
+    DeleteImmediate(String),
+    /// 打开回收站窗口。
+    OpenTrash,
+    /// 从回收站还原一条或多条便签。
+    RestoreTrash(Vec<String>),
+    /// 彻底删除回收站中的一条或多条便签。
+    PurgeTrash(Vec<String>),
+    /// 清空回收站。
+    ClearTrash,
     /// 开机自启开关。
     Autostart(bool),
     /// 退出程序。
     Quit,
     /// 正文被修改（触发防抖保存 + 更新修改时间）。携带便签 id。
     TextChanged(String),
-    // ---- 标签页 ----
-    /// 切换标签页。
-    SwitchTab(String, usize),
-    /// 重命名标签页（便签 id、标签索引、新标题）。
-    RenameTab(String, usize, String),
-    /// 新建标签页。
-    AddTab(String),
-    /// 关闭标签页（至少保留一张）。
-    CloseTab(String, usize),
+    // ---- 便签标题 ----
+    /// 重命名便签（便签 id、新标题）。
+    RenameNote(String, String),
     // ---- 行内提醒 ----
     /// 在指定正文行写入或清除 `@时间`（Unix 秒；None 表示清除该行）。
     SetLineReminder(String, usize, Option<u64>),
     /// 打开自定义日期时间选择器（目标便签 id、行号）。
     OpenCustomReminder(String, usize),
+    /// 打开提醒清单汇总窗口（触发铃铛的便签 id、光标行号）。
+    OpenReminderList(String, usize),
+    /// 从提醒清单跳转到某条提醒（便签 id、行号）。
+    FocusReminder(String, usize),
+    /// 清除指定便签某行上的 `@时间` 标记。
+    ClearLineReminder(String, usize),
     // ---- 编辑辅助 ----
     /// 字体缩放步数（每步 10%，Windows 记事本规则：Ctrl+滚轮 / Ctrl+±）。
     FontZoom(i32),
@@ -136,8 +148,6 @@ pub enum NoteAction {
     RenameScene(usize, String),
     /// 显示单个便签（托盘菜单「打开便签」项）。
     ShowNote(String),
-    /// 显示便签并切到指定标签页（便签中心搜索结果点击）。
-    FocusTab(String, usize),
     /// 把便签加入/移出第 N 组场景（右键菜单「添加到场景」）。
     ToggleNoteInScene(String, usize),
     /// 编辑态右键菜单的编辑命令，跨视口送回便签 TextEdit 执行。

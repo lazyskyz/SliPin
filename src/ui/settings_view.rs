@@ -1,8 +1,8 @@
-//! 「便签设置」面板：预设四色与自定义 RGB、字体字号与字体颜色、行间距、不透明度与尺寸。
+//! 「便签设置」面板：预设八色与自定义 RGB、字体字号与三色墨色、行间距、不透明度与尺寸。
 //! 颜色控件全部画在设置窗口内部，不用窗口外弹层，避免被原生窗口边界裁切。
 //! 改动即时写回单张便签的 NoteStyle；关闭统一走标题栏 ×。
 
-use crate::note::{Note, NoteColor};
+use crate::note::{InkPreset, Note, NoteColor};
 use crate::ui::{fonts, NoteAction};
 use egui::{Color32, RichText, Stroke, Ui};
 
@@ -31,7 +31,7 @@ fn contrast_ink(rgb: [u8; 3]) -> Color32 {
 /// 中文标签列宽 = 4 个汉字的自然宽度（最长行「字体颜色」），逐字分散对齐：
 /// 首字贴左、末字贴右，两字标签与四字标签左右两端齐平；
 /// 标签列与右侧控件之间统一留 12px 空白（item_spacing 8 + 补白 4）。
-fn field_row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
+pub(crate) fn field_row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
     const LABEL_GAP: f32 = 12.0;
     ui.horizontal(|ui| {
         let ink = ui.visuals().text_color();
@@ -110,8 +110,8 @@ struct CustomColorInput {
 }
 
 /// 单个「自定义」色块 + 红色/绿色/蓝色数值输入。
-/// `vertical_rgb = true`：窄竖排色块 + 竖排三行 RGB，三行总高锁定 61px 与双排预设齐平；
-/// `vertical_rgb = false`：常规色块 + 横排三通道，供字体颜色区使用。
+/// `vertical_rgb = true`：窄竖排色块 + 竖排三行 RGB，三行总高锁定 61px 与两排预设齐平；
+/// `vertical_rgb = false`：首行放 `before_swatch` 的预设墨色 + 自定义色块，次行横排三通道。
 /// 色块底色实时跟随 rgb；两组控件用 push_id 隔离，避免 egui 自动 id 撞车。
 fn custom_color_field(
     ui: &mut Ui,
@@ -174,41 +174,44 @@ fn custom_color_field(
                 });
             });
         } else {
-            // 字体颜色区：前置色块（「默认」）+「自定义」色块 + 三通道，同处一个 horizontal，
-            // 保证按钮尺寸与顶底基线严格一致；不用 with_main_justify 避免窗口宽度正反馈。
+            // 字体颜色区：首行「三种预设墨色 + 自定义」色块同高同宽，次行横排三通道；
+            // 不用 with_main_justify 避免窗口宽度正反馈。
             let gap = 8.0;
-            let swatch_gap = 18.0; // 「自定义」色块与「红色」之间拉开，其余通道仍 8px
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                before_swatch(ui);
-                let row_w = ui.available_width();
-                let channel_w = ((row_w - swatch_w - swatch_gap - gap * 3.0) / 3.0).max(58.0);
-                out.clicked = ui
-                    .add(swatch)
-                    .on_hover_text(crate::i18n::fmt("{}：{}", &[&label, &fmt_hex(rgb)]))
-                    .clicked();
-                ui.add_space(swatch_gap - gap);
-                for &(ch, idx, label_ink) in &RGB_CHANNELS {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(channel_w, 24.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.label(RichText::new(crate::i18n::t(ch)).strong().color(label_ink));
-                            let mut v = cur[idx] as i32;
-                            let dv_w = (ui.available_width() - 4.0).clamp(26.0, 54.0);
-                            if ui
-                                .add_sized(
-                                    [dv_w, 24.0],
-                                    egui::DragValue::new(&mut v).range(0..=255).speed(1.0),
-                                )
-                                .changed()
-                            {
-                                cur[idx] = v.clamp(0, 255) as u8;
-                                changed = true;
-                            }
-                        },
-                    );
-                }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(gap, 6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    before_swatch(ui);
+                    out.clicked = ui
+                        .add(swatch)
+                        .on_hover_text(crate::i18n::fmt("{}：{}", &[&label, &fmt_hex(rgb)]))
+                        .clicked();
+                });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    let channel_w = ((ui.available_width() - gap * 3.0) / 3.0).max(58.0);
+                    for &(ch, idx, label_ink) in &RGB_CHANNELS {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(channel_w, 24.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label(RichText::new(crate::i18n::t(ch)).strong().color(label_ink));
+                                let mut v = cur[idx] as i32;
+                                let dv_w = (ui.available_width() - 4.0).clamp(26.0, 54.0);
+                                if ui
+                                    .add_sized(
+                                        [dv_w, 24.0],
+                                        egui::DragValue::new(&mut v).range(0..=255).speed(1.0),
+                                    )
+                                    .changed()
+                                {
+                                    cur[idx] = v.clamp(0, 255) as u8;
+                                    changed = true;
+                                }
+                            },
+                        );
+                    }
+                });
             });
         }
         out.rgb = changed.then_some(cur);
@@ -225,48 +228,51 @@ pub fn show(ui: &mut Ui, note: &mut Note, actions: &mut Vec<NoteAction>) {
     let old_spacing = ui.spacing().item_spacing;
     ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
 
-    // 便签颜色区：左侧 2 列预设，右侧窄竖排「自定义」色块 + 三行 RGB。
-    // group 左右内边距各 8，竖排自定义色块宽 30，RGB 标签+输入框约 88。
+    // 三个分组统一内宽，保证右侧灰框上下对齐；禁用 available_width() 避免
+    // 与 dialog 视口按窗口矩形回写 InnerSize 的机制形成宽度正反馈。
+    const PANEL_INNER_W: f32 = 484.0;
+    const PRESET_SWATCH_H: f32 = 28.0;
+    // 左侧 8 预设等宽两行（每行 4 个），右侧窄竖排「自定义」色块 + 三行 RGB。
+    // 预设区宽 = 总内宽 - 竖排自定义 30 - RGB 88 - 两处 8px 间隔。
     let custom_narrow_w = 30.0;
     let rgb_w = 88.0;
-    let preset_w = ((ui.available_width() - 16.0 - custom_narrow_w - rgb_w - 8.0 * 3.0) / 2.0)
-        .max(62.0);
-    // 便签颜色区的「自定义」色块竖跨两排预设，与两排上下齐平（28 + 5 行距 + 28）。
-    let tall_swatch_h = 28.0 * 2.0 + 5.0;
+    let preset_area_w = PANEL_INNER_W - custom_narrow_w - rgb_w - 8.0 * 2.0;
+    let swatch_w = (preset_area_w - 8.0 * 3.0) / 4.0;
+    // 「自定义」色块竖跨两排预设，与两排上下齐平（2×28 + 1×5）。
+    let tall_swatch_h = PRESET_SWATCH_H * 2.0 + 5.0;
 
-    // ---- 便签颜色：左侧 4 预设 2×2 双排，右侧自定义色块 + 竖排 RGB ----
+    // ---- 便签颜色：左侧 8 预设 2×4 两行（等宽同字号），右侧自定义色块 + 竖排 RGB ----
     section_title(ui, crate::i18n::t("便签颜色"));
     egui::Frame::group(ui.style()).inner_margin(8.0).show(ui, |ui| {
-        // 固定最小宽度而非 available_width()：后者会与 dialog 视口按窗口矩形回写
-        // InnerSize 的机制形成宽度正反馈（逐帧撑大直至越界崩溃）。
-        ui.set_min_width(440.0);
+        ui.set_min_width(PANEL_INNER_W);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let preset_selected = note.style.paper_rgb.is_none();
             ui.vertical(|ui| {
-                for row in NoteColor::all().chunks(2) {
+                for row in NoteColor::all().chunks(4) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         for c in row {
                             let selected = preset_selected && note.color == *c;
-                            // 浅色纸面配纯黑字；选中态用「✓」标记，避免白字看不清或加黑框。
+                            // 默认墨色随纸面（浅纸纯黑、钴蓝与酒红纯白）；选中态用「√」标记。
                             let label = if selected {
-                                format!("✓ {}", c.label())
+                                format!("√ {}", c.label())
                             } else {
                                 c.label().to_owned()
                             };
-                            let btn = egui::Button::new(
-                                RichText::new(label)
-                                    .color(c.ink())
-                                    .strong(),
-                            )
-                            .fill(c.paper())
-                            .min_size(egui::vec2(preset_w, 28.0))
-                            .corner_radius(6.0)
-                            // 预设色块一律无边框：选中态靠「✓」区分。
-                            .stroke(Stroke::NONE);
+                            let text = RichText::new(label)
+                                .color(c.ink())
+                                .strong()
+                                .size(13.0);
+                            let btn = egui::Button::new(text)
+                                .fill(c.paper())
+                                .min_size(egui::vec2(swatch_w, PRESET_SWATCH_H))
+                                .corner_radius(6.0)
+                                // 预设色块一律无边框：选中态靠「√」区分。
+                                .stroke(Stroke::NONE)
+                                .truncate();
                             if ui
-                                .add(btn)
+                                .add_sized([swatch_w, PRESET_SWATCH_H], btn)
                                 .on_hover_text(crate::i18n::fmt("预设{}便签", &[&c.label()]))
                                 .clicked()
                             {
@@ -307,9 +313,7 @@ pub fn show(ui: &mut Ui, note: &mut Note, actions: &mut Vec<NoteAction>) {
     // ---- 字体与字号：字体、字号（+/-）、字体颜色（字号下面）、行间距 ----
     section_title(ui, crate::i18n::t("字体与字号"));
     egui::Frame::group(ui.style()).inner_margin(8.0).show(ui, |ui| {
-        // 固定最小宽度而非 available_width()：后者会与 dialog 视口按窗口矩形回写
-        // InnerSize 的机制形成宽度正反馈（逐帧撑大直至越界崩溃）。
-        ui.set_min_width(440.0);
+        ui.set_min_width(PANEL_INNER_W);
         field_row(ui, crate::i18n::t("字体"), |ui| {
             let current_font_label = if note.style.font_family.is_empty() {
                 crate::i18n::t("系统默认").to_owned()
@@ -424,29 +428,50 @@ pub fn show(ui: &mut Ui, note: &mut Note, actions: &mut Vec<NoteAction>) {
             });
         });
         let text_rgb = note.style.text_rgb.unwrap_or(ink_default);
+        let active_ink = note
+            .style
+            .text_rgb
+            .and_then(InkPreset::from_rgb)
+            .unwrap_or(InkPreset::Black);
         field_row(ui, crate::i18n::t("字体颜色"), |ui| {
-            // 「默认」与「自定义」同处一个 horizontal，尺寸/基线严格一致。
-            // 「默认」把 text_rgb 置回 None，恢复默认墨色（纯黑）。
-            let id_for_default = id.clone();
+            // 三种配套墨色（纯黑默认 / 靛墨蓝 / 象牙白）与「自定义」色块同尺寸、同基线。
+            // 浅色块用黑字并加细描边，深色块用白字；选纯黑时把 text_rgb 置回 None。
+            let id_for_ink = id.clone();
             let input = custom_color_field(
                 ui, text_rgb, crate::i18n::t("自定义字体颜色"), "text_rgb", TEXT_SWATCH_W, TEXT_SWATCH_H, false,
                 |ui| {
-                    let default_btn = egui::Button::new(
-                        RichText::new(crate::i18n::t("默认"))
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(Color32::from_rgb(ink_default[0], ink_default[1], ink_default[2]))
-                    .min_size(egui::vec2(TEXT_SWATCH_W, TEXT_SWATCH_H))
-                    .corner_radius(6.0)
-                    .stroke(Stroke::NONE);
-                    if ui
-                        .add(default_btn)
-                        .on_hover_text(crate::i18n::t("恢复默认字体颜色"))
-                        .clicked()
-                    {
-                        note.style.text_rgb = None;
-                        actions.push(NoteAction::StyleChanged(id_for_default));
+                    for preset in InkPreset::all() {
+                        let selected = active_ink == preset;
+                        let label = if selected {
+                            format!("√ {}", preset.short_label())
+                        } else {
+                            preset.short_label().to_owned()
+                        };
+                        let stroke = if preset == InkPreset::Ivory {
+                            Stroke::new(0.8, Color32::from_rgb(150, 146, 138))
+                        } else {
+                            Stroke::NONE
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(label).strong().color(preset.button_text_color()),
+                        )
+                        .fill(preset.color())
+                        .min_size(egui::vec2(TEXT_SWATCH_W, TEXT_SWATCH_H))
+                        .corner_radius(6.0)
+                        .stroke(stroke);
+                        let hex = fmt_hex(preset.rgb());
+                        let hover = crate::i18n::fmt(
+                            "{}：{}",
+                            &[&preset.label() as &dyn std::fmt::Display, &hex.as_str()],
+                        );
+                        if ui.add(btn).on_hover_text(hover).clicked() {
+                            note.style.text_rgb = if preset == InkPreset::Black {
+                                None
+                            } else {
+                                Some(preset.rgb())
+                            };
+                            actions.push(NoteAction::StyleChanged(id_for_ink.clone()));
+                        }
                     }
                 },
             );
@@ -474,9 +499,7 @@ pub fn show(ui: &mut Ui, note: &mut Note, actions: &mut Vec<NoteAction>) {
     egui::Frame::group(ui.style())
         .inner_margin(8.0)
         .show(ui, |ui| {
-            // 固定最小宽度而非 available_width()：后者会与 dialog 视口按窗口矩形回写
-        // InnerSize 的机制形成宽度正反馈（逐帧撑大直至越界崩溃）。
-        ui.set_min_width(440.0);
+            ui.set_min_width(PANEL_INNER_W);
             let mut w = note.size[0];
             let mut h = note.size[1];
             let ratio = if h > 1.0 { w / h } else { 1.0 };

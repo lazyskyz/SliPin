@@ -76,10 +76,10 @@ pub fn show(
                     for n in notes {
                         let checked = group.items.iter().any(|it| it.id == n.id);
                         let mut c = checked;
-                        let label = if n.tab().title.is_empty() {
+                        let label = if n.title.is_empty() {
                             n.summary()
                         } else {
-                            format!("{} — {}", n.tab().title, n.summary())
+                            format!("{} — {}", n.title, n.summary())
                         };
                         let cb = ui.checkbox(&mut c, label);
                         if cb.clicked() {

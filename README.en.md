@@ -16,13 +16,13 @@ Current version: **1.1.0**. The version in `Cargo.toml` is the single source of 
 |---|---|---|
 | 1 | Multiple notes | Create, drag, resize, and delete notes; each note is its own native window |
 | 2 | **Pin to Desktop · Win+D immune** | Pinned notes are owned by the desktop's `SHELLDLL_DefView`, marked `WS_EX_TOOLWINDOW`, and kept at the bottom of the Z-order; **Win+D does not hide them**, and unpinning restores ordinary window behavior |
-| 3 | **Four Google-inspired paper presets** | Yellow `#FCE174` (warm canary), Green `#B4E8C6` (mint leaf), Blue `#B0DBFA` (sky blue), and Red `#FBC6B8` (soft coral)—same hue family as Google's icon palette, shifted and lightened for comfortable large-area paper use. Default body text is pure black `#000000`; the format bar and corner strokes are derived by subtly darkening each paper tone, plus a custom color picker |
+| 3 | **Eight-color paper palette + three coordinated inks** | Eight equal-width swatches in two rows: top Marigold `#FBC641`, Tan `#B9956A`, Butter Yellow `#FFE8A3`, Teal `#2E8B84`; bottom Cobalt `#00489B`, Burgundy `#A62B43`, Mist Blue `#C6E1F4`, Lilac `#DED5F2`. Three coordinated text colors—pure black `#000000` (default), Indigo Ink `#23395B` (cool dark ink for light paper, 7.3–9.6:1; 5.1:1 on Teal with pure black), and Ivory Ink `#FFF6E8` (warm light ink for dark paper, 8.2:1 on Cobalt and 6.4:1 on Burgundy). Cobalt and Burgundy automatically default to pure white `#FFFFFF` text. The format bar and border are derived by darkening each paper tone by 6% / 15%, plus a custom color picker |
 | 4 | **Better Stickies-style editor** | The paper begins 3 px below the top edge with rounded corners; the top 30 px is reserved blank space on the paper (empty in display mode) that reveals a vector toolbar on hover/edit (last modified, delete, settings, always on top, pin to desktop, hide content, close), paired with a bottom format bar in a matching muted tone derived from the paper color (H1/H2, bold, italic, font & size, color, checkbox, list, reminder, `+`). The entire paper area is editable—no tab strip, no divider line; every button is functional |
 | 4b | **Note Settings panel** | Opened from the gear menu: font, font size, text color, paper color, opacity, width/height, aspect-ratio lock, and note search; saved per note |
 | 4c | **Toggle content visibility** | The slashed-eye button in the top toolbar hides or shows the text while keeping the paper; you can still edit to restore it |
 | 5 | **Three states driven naturally by the mouse** | Pointer leaves → save and return to display mode (plain yellow paper, editor releases keyboard focus); pointer enters → hover state (top toolbar and corner handles); click the yellow paper → edit state (caret at the end). The context menu is always available |
 | 6 | Window size and initial placement | Default **413 × 333** and font size **18**. With only the executable present and no configuration, the first note is centered horizontally and placed 61.8% down from the top of the screen. Resize from any edge or corner; dimensions persist per note. Collapsing has been removed |
-| 7 | Hide / restore from tray | Tray menu: New Note / Show All / Hide All / Note Workspaces / Open Notes / Start with Windows / Exit; left-clicking the tray icon shows all notes |
+| 7 | Hide / restore from tray | Tray menu: New Note / Show All / Hide All / Note Workspaces / Open Notes / Trash (N) / Start with Windows / Exit; left-clicking the tray icon shows all notes |
 | 8 | **Single instance** | `CreateMutexW` prevents duplicate launches; starting a second copy wakes the running instance and brings its notes forward |
 | 9 | **Ordered-list renumbering** | On save, only existing numbered Markdown lists are renumbered (supports indentation, `1.` / `1)`, and skips code fences); plain lines are never auto-numbered |
 | 10 | **Markdown** | Standard Markdown bodies; **live in-place formatting while editing** (markers dimmed, headings/bold/italic/strikethrough/highlight/inline code/lists applied immediately without caret drift) and lightweight rendering in display mode |
@@ -31,10 +31,10 @@ Current version: **1.1.0**. The version in `Cargo.toml` is the single source of 
 | 13 | Always on top | Toggle from the context menu (mutually exclusive with pinning; pinning takes precedence) |
 | 14 | DPI awareness / autostart | Manifest declares PerMonitorV2; HKCU Run autostart is available only from the system tray context menu |
 | 15 | Debounced autosave | Changes are written to disk 700 ms after the last edit; position, size, color, text, and pinned state are restored on restart |
-| 16 | **Multiple pages** | A single note can hold multiple pages, each with its own Markdown body. Page switching, creation, renaming, and closing live in the context menu's **Pages** submenu; `+` in the bottom bar is identical to **New Page** |
+| 16 | **Single body per note** | Each note maps to one Markdown body (`slips/<id>.md`), with its title editable via **Rename Note…** in the context menu; no multi-page tabs or tab strip |
 | 17 | **Checklists** | The bottom ☑ button inserts `- [ ]`; display mode renders ☐/☑ and strikes through completed items |
-| 18 | **Unified inline reminders (per line)** | With the caret on a line, click the bottom 🔔 button or press `Ctrl+Shift+R` and choose **In 5 minutes / In 30 minutes / In 1 hour** or **Custom…** (calendar + hour/minute controls) to append an `@time` marker to that line. You can also type `@HH:MM` / `@MM-DD HH:MM` / `@YYYY-MM-DD HH:MM` directly (e.g. `- [ ] Send the report @18:30`). Each line reminds independently and the popup shows that exact line; checking it off (`- [x]`) or removing the marker cancels it. The menu's top row shows the current line's remaining time, and the context menu shows the next reminder and total count. Legacy page-level reminders are migrated to inline to-do lines automatically. |
-| 19 | **Note search** | Opened from the Note Settings panel; searches titles and bodies across all notes and all pages |
+| 18 | **Unified inline reminders + Reminder List** | Click the bottom 🔔 button to open the **Reminder List**—a fixed 300 px wide vertical panel whose height adapts to the number of entries, docked 12 px beside the triggering note and automatically avoiding all visible notes (right → left → down → up). It gathers every inline `@time` reminder across all notes in due-time order; **Jump** opens the exact note and line, while **Clear** removes that line's marker. The bottom of the list offers quick actions for the line where your caret was: **In 5 minutes / In 30 minutes / In 1 hour / Custom…** (calendar + hour/minute controls) or clearing the current line. `Ctrl+Shift+R` opens the same list. You can also type `@HH:MM` / `@MM-DD HH:MM` / `@YYYY-MM-DD HH:MM` directly (e.g. `- [ ] Send the report @18:30`). Each line reminds independently and the popup shows that exact line; checking it off (`- [x]`) cancels it. The context menu shows the next reminder and total count; legacy reminders are migrated to inline to-do lines automatically. |
+| 19 | **Note search** | Opened from the Note Settings panel; searches titles and bodies across all notes |
 | 20 | **Text zoom (Windows Notepad rules)** | In both display and edit modes: `Ctrl+wheel` steps ±10% per notch; `Ctrl+=` / `Ctrl+Numpad +` zooms in, `Ctrl+-` / `Ctrl+Numpad -` zooms out, `Ctrl+0` / `Ctrl+Numpad 0` resets to 100%. Range 10%–500%. Only on-screen text is scaled—the window size and saved font size are untouched |
 | 21 | **Ctrl+Alt+N to create** | Global hotkey that creates a note from any application |
 | 22 | Click to edit / drag to resize | Click the yellow paper to edit (caret at the end); drag any of the four edges or corners to resize in both display and edit modes (a small folded corner hints at the bottom right) |
@@ -43,10 +43,11 @@ Current version: **1.1.0**. The version in `Cargo.toml` is the single source of 
 | 25 | **B / I apply to the selection** | With text selected, **B** and **I** wrap the selection in `**` / `*` instead of appending to the end; with no selection, placeholder text is inserted and selected so typing replaces it |
 | 26 | **Double-tap modifier to peek (rebindable)** | By default, press **Alt** twice within 350 ms to temporarily raise all pinned notes for a quick look (without stealing focus or writing to disk); press **Esc** to return them to their exact desktop Z-order and coordinates, even if they were moved while raised. Under **Shortcut Settings → Peek at Pinned Notes**, you can change the tap key (Alt / Ctrl / Shift / Win), the interval (150–1500 ms), and the restore key (Esc / F1–F12 / `` ` ``, etc.). Changes are written to the `peek` section of `hotkeys.yaml`, take effect immediately, and persist across restarts |
 | 27 | **Built-in bilingual User Guide** | Available from **User Guide…** in the gear menu and from the **About SliPin** dialog. `docs/help_zh-cn.md` and `docs/help_en.md` are embedded at compile time via `include_str!`, keeping the executable truly single-file and portable; the guide follows the interface language instantly |
+| 28 | **Recycle Bin with 7-day buffer** | The toolbar trash button requires two clicks within 3 seconds; **Delete This Note** in the context menu and `Ctrl+Shift+Del` move the note to `trash/` in one step instead of erasing it. Open **Trash (N)** from the tray menu or the transient **Moved to Trash · View** toast. Each entry occupies one row with a checkbox, title, deletion time, and days remaining; a single set of **Restore** / **Delete Permanently** buttons handles single or batch selections, alongside Select All and Empty Trash. Restoring reinstates position, color, font size, pinned/topmost state, and body. Expired entries (7 days) are purged on startup and every 2 hours while running |
 
 ### Portable data layout
 
-Data lives next to `SliPin.exe`, so moving to another computer is as simple as copying the folder. To uninstall, delete the executable plus `slipin.yaml`, `settings.yaml`, `hotkeys.yaml`, and `slips/` (and remove the `SliPin` registry `Run` entry if autostart was enabled).
+Data lives next to `SliPin.exe`, so moving to another computer is as simple as copying the folder. To uninstall, delete the executable plus `slipin.yaml`, `settings.yaml`, `hotkeys.yaml`, `slips/`, and `trash/` (and remove the `SliPin` registry `Run` entry if autostart was enabled).
 
 ```
 SliPin/
@@ -55,11 +56,14 @@ SliPin/
 ├── settings.yaml         # Global settings (UI language, fonts, ...)
 ├── hotkeys.yaml          # Shortcut bindings
 ├── scenes.yaml           # Workspace snapshots
-└── slips/
-    └── nXXXX_t0.md       # Plain Markdown note body
+├── slips/
+│   └── nXXXX.md           # Plain Markdown note body (one file per note)
+└── trash/                 # Recycle bin: 7-day buffer, then auto-purged
+    ├── nXXXX.md           # Deleted note body
+    └── nXXXX.yaml         # Full metadata + deleted_at (Unix seconds)
 ```
 
-Legacy `index.yaml` / `notes/` / `stickys/` / `desktopsticky.yaml` layouts are migrated automatically on startup to `slipin.yaml` / `slips/` without data loss.
+Legacy `index.yaml` / `notes/` / `stickys/` / `desktopsticky.yaml` layouts and multi-page `nXXXX_tN.md` files are migrated automatically on startup to `slipin.yaml` / `slips/` without data loss.
 
 ---
 
@@ -114,6 +118,7 @@ SliPin/
 │   │   ├── hotkeys.rs       # Rebindable shortcuts and peek settings
 │   │   ├── scene_view.rs    # Workspace management
 │   │   ├── reminder_view.rs # Custom reminder date-time picker (calendar + hour/minute)
+│   │   ├── trash_view.rs   # Recycle Bin window (one row per entry + batch restore/purge)
 │   │   ├── fonts.rs         # Windows font registry (loaded on demand as egui font families)
 │   │   ├── help_view.rs     # Built-in bilingual guide viewport (reuses markdown.rs)
 │   │   ├── icons.rs         # Vector icons drawn with Painter, without font glyphs
@@ -174,7 +179,7 @@ cp target/x86_64-pc-windows-gnu/release/SliPin.exe dist/
 objdump -p dist/SliPin.exe | grep "DLL Name"
 ```
 
-**Running**: double-click `SliPin.exe`. On first launch it creates one default yellow note; `slipin.yaml` and `slips/*.md` are written next to the executable and autosaved. Right-click a note for its actions, and use the tray icon to restore hidden notes.
+**Running**: double-click `SliPin.exe`. On first launch it creates one default marigold note; `slipin.yaml` and `slips/*.md` are written next to the executable and autosaved. Right-click a note for its actions, and use the tray icon to restore hidden notes.
 
 ---
 
@@ -196,7 +201,7 @@ Earlier approaches polled for minimized windows and restored them after the fact
 | Check | Result |
 |---|---|
 | Release build | `cargo build --release --target x86_64-pc-windows-gnu` passes with zero warnings |
-| Unit tests | 93/93 passed (Markdown renumbering, legacy layout migration, shortcut and double-tap gesture rebinding, fixed-key defaults, registry autostart round-trip, first-run position and font size, numpad zoom aliases, embedded bilingual guide integrity, inline `@time` parsing and day rollover, custom date-time conversion and picker rendering, etc.) |
+| Unit tests | 104/104 passed (Markdown renumbering, legacy layout migration, shortcut and double-tap gesture rebinding, fixed-key defaults, registry autostart round-trip, first-run position and font size, numpad zoom aliases, embedded bilingual guide integrity, inline `@time` parsing and day rollover, custom date-time conversion and picker rendering, etc.) |
 | Executable | 5,392,896 B, MD5 `a7fed5190ba9fa37fa2885e56e11252c`; `.rsrc` contains 7 icon sizes (16..256), the `PerMonitorV2` manifest, and `VERSIONINFO` 1.1.0; imports only system DLLs, no VCRUNTIME/MSVCP |
 | Embedded guide and version | Simplified Chinese and English **User Guide** verified on screen (scrolling, tables, shortcuts, wrapping); `Cargo.toml` = 1.1.0 as the single source of truth, matching both the executable's FileVersion/ProductVersion and the **About SliPin** dialog |
 | First run (executable only, no config) | Creates one note automatically, centered horizontally and at 61.8% vertically; default font size 18 (measured center `(960.5, 667.5)` vs. target `(960, 667.44)`); empty-state hint `(Empty note · Click to edit)` |

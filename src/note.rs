@@ -7,42 +7,58 @@ use egui::Color32;
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 四种便签颜色（黄/绿/蓝/红）：与 Google 图标色系同源但各自偏移色相、
-/// 提亮降饱和，成为适合大面积纸面的便签色：
-/// 黄 #FCE174（暖鹅黄，Google 黄偏橙 → 更明快）、
-/// 绿 #B4E8C6（薄荷豆绿）、蓝 #B0DBFA（晴空蓝）、红 #FBC6B8（珊瑚红）。
-/// 默认正文墨色为纯黑 #000000；其余色阶（按钮片 / 格式栏 / 边框）按主色压暗派生。
+/// 八种便签颜色：两行等宽预设，顺序按暖浅 → 深冷协调排列。
+/// 上排：明黄 #FBC641、驼棕 #B9956A、黄色 #FFE8A3、松石青 #2E8B84；
+/// 下排：钴蓝 #00489B、酒红 #A62B43、蓝色 #C6E1F4、紫色 #DED5F2
+/// （用户指定四色：明黄、驼棕、钴蓝、酒红；晨光纸保留：黄色、绿色、蓝色、紫色）。
+/// 默认正文墨色为纯黑 #000000；钴蓝与酒红两张深纸自动改用纯白 #FFFFFF
+/// （纯黑在其上仅 2.40:1 / 3.05:1 不可读，纯白 8.75:1 / 6.89:1），仍可手动选墨色。
+/// 格式栏与边框按纸面压暗 6% / 15% 派生。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum NoteColor {
+    Cobalt,
+    Gold,
+    Tan,
+    Berry,
     #[default]
+    #[serde(alias = "Apricot", alias = "Mint", alias = "Oat", alias = "Rose")]
     Yellow,
-    Red,
     Green,
     Blue,
+    #[serde(alias = "Red")]
+    Purple,
 }
 
 impl NoteColor {
-    /// 纸面主色（悬停/编辑态）：Google 色系偏移后的便签纸色。
+    /// 纸面主色（悬停/编辑态）。
     pub fn paper(self) -> Color32 {
         match self {
-            NoteColor::Yellow => Color32::from_rgb(252, 225, 116), // #FCE174 暖鹅黄
-            NoteColor::Green => Color32::from_rgb(180, 232, 198),  // #B4E8C6 薄荷豆绿
-            NoteColor::Blue => Color32::from_rgb(176, 219, 250),   // #B0DBFA 晴空蓝
-            NoteColor::Red => Color32::from_rgb(251, 198, 184),    // #FBC6B8 珊瑚红
+            NoteColor::Cobalt => Color32::from_rgb(0, 72, 155),    // #00489B 钴蓝
+            NoteColor::Gold => Color32::from_rgb(251, 198, 65),    // #FBC641 明黄
+            NoteColor::Tan => Color32::from_rgb(185, 149, 106),    // #B9956A 驼棕
+            NoteColor::Berry => Color32::from_rgb(166, 43, 67),    // #A62B43 酒红
+            NoteColor::Yellow => Color32::from_rgb(255, 232, 163), // #FFE8A3 奶油鹅黄
+            NoteColor::Green => Color32::from_rgb(46, 139, 132),   // #2E8B84 松石青
+            NoteColor::Blue => Color32::from_rgb(198, 225, 244),   // #C6E1F4 薄雾天蓝
+            NoteColor::Purple => Color32::from_rgb(222, 213, 242), // #DED5F2 丁香浅紫
         }
     }
 
     /// 展示态纸面色：主色略暗一档（×0.985），比悬停态沉稳。
     pub fn paper_display(self) -> Color32 {
         match self {
-            NoteColor::Yellow => Color32::from_rgb(248, 222, 114),
-            NoteColor::Green => Color32::from_rgb(177, 229, 195),
-            NoteColor::Blue => Color32::from_rgb(173, 216, 246),
-            NoteColor::Red => Color32::from_rgb(247, 195, 181),
+            NoteColor::Cobalt => Color32::from_rgb(0, 71, 153),
+            NoteColor::Gold => Color32::from_rgb(247, 195, 64),
+            NoteColor::Tan => Color32::from_rgb(182, 147, 104),
+            NoteColor::Berry => Color32::from_rgb(164, 42, 66),
+            NoteColor::Yellow => Color32::from_rgb(251, 229, 161),
+            NoteColor::Green => Color32::from_rgb(45, 137, 130),
+            NoteColor::Blue => Color32::from_rgb(195, 222, 240),
+            NoteColor::Purple => Color32::from_rgb(219, 210, 238),
         }
     }
 
-    /// 底部格式栏按钮片：与纸面同色，浅色底配黑色图标。
+    /// 底部格式栏按钮片：与纸面同色。
     pub fn chip(self) -> Color32 {
         self.paper()
     }
@@ -50,39 +66,126 @@ impl NoteColor {
     /// 底部格式栏底色：主色压暗 6%，比纸面深一档承载按钮片。
     pub fn format_bar(self) -> Color32 {
         match self {
-            NoteColor::Yellow => Color32::from_rgb(237, 212, 109),
-            NoteColor::Green => Color32::from_rgb(169, 218, 186),
-            NoteColor::Blue => Color32::from_rgb(165, 206, 235),
-            NoteColor::Red => Color32::from_rgb(236, 186, 173),
+            NoteColor::Cobalt => Color32::from_rgb(0, 68, 146),    // #004492
+            NoteColor::Gold => Color32::from_rgb(236, 186, 61),    // #ECBA3D
+            NoteColor::Tan => Color32::from_rgb(174, 140, 100),    // #AE8C64
+            NoteColor::Berry => Color32::from_rgb(156, 40, 63),    // #9C283F
+            NoteColor::Yellow => Color32::from_rgb(240, 218, 153), // #F0DA99
+            NoteColor::Green => Color32::from_rgb(43, 131, 124),   // #2B837C
+            NoteColor::Blue => Color32::from_rgb(186, 212, 229),   // #BAD4E5
+            NoteColor::Purple => Color32::from_rgb(209, 200, 227), // #D1C8E3
         }
     }
 
-    /// 默认正文墨色：纯黑 #000000。
+    /// 默认正文墨色：浅色纸为纯黑 #000000；钴蓝与酒红深纸为纯白 #FFFFFF。
     pub fn ink(self) -> Color32 {
-        Color32::BLACK
+        match self {
+            NoteColor::Cobalt | NoteColor::Berry => Color32::WHITE,
+            _ => Color32::BLACK,
+        }
     }
 
     /// 边框/四角标色：主色压暗 15%，柔和同色系描边。
     pub fn border(self) -> Color32 {
         match self {
-            NoteColor::Yellow => Color32::from_rgb(214, 191, 99),
-            NoteColor::Green => Color32::from_rgb(153, 197, 168),
-            NoteColor::Blue => Color32::from_rgb(150, 186, 212),
-            NoteColor::Red => Color32::from_rgb(213, 168, 156),
+            NoteColor::Cobalt => Color32::from_rgb(0, 61, 132),    // #003D84
+            NoteColor::Gold => Color32::from_rgb(213, 168, 55),    // #D5A837
+            NoteColor::Tan => Color32::from_rgb(157, 127, 90),     // #9D7F5A
+            NoteColor::Berry => Color32::from_rgb(141, 37, 57),    // #8D2539
+            NoteColor::Yellow => Color32::from_rgb(217, 197, 139), // #D9C58B
+            NoteColor::Green => Color32::from_rgb(39, 118, 112),   // #277670
+            NoteColor::Blue => Color32::from_rgb(168, 191, 207),   // #A8BFCF
+            NoteColor::Purple => Color32::from_rgb(189, 181, 206), // #BDB5CE
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            NoteColor::Cobalt => crate::i18n::t("钴蓝"),
+            NoteColor::Gold => crate::i18n::t("明黄"),
+            NoteColor::Tan => crate::i18n::t("驼棕"),
+            NoteColor::Berry => crate::i18n::t("酒红"),
             NoteColor::Yellow => crate::i18n::t("黄色"),
-            NoteColor::Red => crate::i18n::t("红色"),
-            NoteColor::Green => crate::i18n::t("绿色"),
+            NoteColor::Green => crate::i18n::t("松石青"),
             NoteColor::Blue => crate::i18n::t("蓝色"),
+            NoteColor::Purple => crate::i18n::t("紫色"),
         }
     }
 
-    pub fn all() -> [NoteColor; 4] {
-        [NoteColor::Yellow, NoteColor::Red, NoteColor::Green, NoteColor::Blue]
+    pub fn all() -> [NoteColor; 8] {
+        [
+            NoteColor::Gold,
+            NoteColor::Tan,
+            NoteColor::Yellow,
+            NoteColor::Green,
+            NoteColor::Cobalt,
+            NoteColor::Berry,
+            NoteColor::Blue,
+            NoteColor::Purple,
+        ]
+    }
+}
+
+/// 三种配套字体颜色：纯黑默认 + 靛墨蓝（冷调深墨）+ 象牙白（暖调浅墨）。
+/// 最终八色明暗各半，因此除默认黑外，另两色一深一浅：
+/// 靛墨蓝在奶油鹅黄 / 薄雾天蓝 / 丁香浅紫 / 明黄上 7.3–9.6:1（AAA）；
+/// 松石青与纯黑对比 5.1:1（AA）；
+/// 象牙白在钴蓝 / 酒红上 8.2:1 / 6.4:1（AAA / AA）。
+/// 「默认」把 text_rgb 置回 None，实际墨色跟随便签纸面（浅纸纯黑、钴蓝与酒红纯白）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum InkPreset {
+    #[default]
+    Black,
+    Indigo,
+    Ivory,
+}
+
+impl InkPreset {
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            InkPreset::Black => [0, 0, 0],       // #000000 默认
+            InkPreset::Indigo => [35, 57, 91],   // #23395B 靛墨蓝
+            InkPreset::Ivory => [255, 246, 232], // #FFF6E8 象牙白
+        }
+    }
+
+    pub fn color(self) -> Color32 {
+        let [r, g, b] = self.rgb();
+        Color32::from_rgb(r, g, b)
+    }
+
+    /// 色块按钮上的文字色：浅色块用黑字，深色块用白字。
+    pub fn button_text_color(self) -> Color32 {
+        match self {
+            InkPreset::Ivory => Color32::BLACK,
+            _ => Color32::WHITE,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            InkPreset::Black => crate::i18n::t("默认"),
+            InkPreset::Indigo => crate::i18n::t("靛墨蓝"),
+            InkPreset::Ivory => crate::i18n::t("象牙白"),
+        }
+    }
+
+    /// 色块上的短标签，保证与「自定义」同宽时不换行。
+    pub fn short_label(self) -> &'static str {
+        match self {
+            InkPreset::Black => crate::i18n::t("默认"),
+            InkPreset::Indigo => crate::i18n::t("靛墨"),
+            InkPreset::Ivory => crate::i18n::t("象牙"),
+        }
+    }
+
+    pub fn all() -> [InkPreset; 3] {
+        [InkPreset::Black, InkPreset::Indigo, InkPreset::Ivory]
+    }
+
+    /// 由自定义 RGB 反查命中的预设（用于设置面板选中态）。
+    pub fn from_rgb(rgb: [u8; 3]) -> Option<InkPreset> {
+        InkPreset::all().into_iter().find(|p| p.rgb() == rgb)
     }
 }
 
@@ -184,27 +287,14 @@ pub enum Mode {
     Editor,
 }
 
-/// 便签里的一个标签页（Better Stickies 里的「页面」）。
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Tab {
-    /// 标签标题，如「欢迎」「无标题」。
+/// 旧版多页存档的兼容条目：仅用于 load 时把旧 `tabs` 合并成一份正文，不再写入存档。
+#[derive(Clone, Debug, Deserialize)]
+pub struct LegacyTab {
+    #[serde(default)]
     pub title: String,
-    /// Markdown 正文：存 `notes/<id>_tN.md`，不进 index.yaml。
-    #[serde(skip)]
-    pub text: String,
-    /// 旧版页面级提醒（Unix 秒）：仅用于 load 时迁移为行内 `@时间`，不再写入存档。
-    #[serde(default, skip_serializing)]
+    /// 旧版页面级提醒（Unix 秒）：仅用于 load 时迁移为行内 `@时间`。
+    #[serde(default)]
     pub reminder: Option<u64>,
-}
-
-impl Tab {
-    pub fn new(title: impl Into<String>) -> Self {
-        Self {
-            title: title.into(),
-            text: String::new(),
-            reminder: None,
-        }
-    }
 }
 
 /// 单张便签的排版/外观设置（「便签设置」面板，按便签保存）。
@@ -256,8 +346,11 @@ impl Default for NoteStyle {
 /// 单张便签。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Note {
-    /// 稳定短 id，同时作为 `notes/<id>_tN.md` 文件名；不随重编号变化。
+    /// 稳定短 id，同时作为 `slips/<id>.md` 文件名；不随重编号变化。
     pub id: String,
+    /// 便签标题（右键「重命名便签」可改），进 slipin.yaml。
+    #[serde(default = "default_title")]
+    pub title: String,
 
     pub color: NoteColor,
     /// 窗口左上角（egui 逻辑点）。
@@ -275,9 +368,10 @@ pub struct Note {
     /// 最后修改时间（Unix 毫秒），顶部工具条显示。
     #[serde(default)]
     pub modified: u64,
-    /// 所有标签页；至少需要一张。
-    #[serde(default)]
-    pub tabs: Vec<Tab>,
+
+    /// 旧版多页存档字段：读取时合并为一份正文，写出时不再出现。
+    #[serde(rename = "tabs", default, skip_serializing)]
+    pub legacy_tabs: Vec<LegacyTab>,
 
     /// 排版/外观设置（便签设置面板）；旧数据缺字段时用默认值。
     #[serde(default)]
@@ -286,9 +380,9 @@ pub struct Note {
     #[serde(default = "default_true")]
     pub content_visible: bool,
 
-    /// 运行时：当前激活的标签页索引。
+    /// 运行时：唯一一份 Markdown 正文，存 `slips/<id>.md`，不进 YAML。
     #[serde(skip)]
-    pub active_tab: usize,
+    pub text: String,
     /// 运行时：当前是否处于编辑态，重启后一律回到展示态。
     #[serde(skip)]
     pub mode: Mode,
@@ -304,7 +398,7 @@ pub struct Note {
     pub resize_from: Option<[f32; 2]>,
     /// 运行时：编辑态的所见即所得缓冲（纯文本 + 逐字符样式）。
     /// 进入编辑时从 markdown 解析；编辑期间 TextEdit 只碰 plain、格式按钮只碰 styles；
-    /// 退出编辑时编码回 markdown 存进 tabs[].text，再清空。不进 YAML / .md。
+    /// 退出编辑时编码回 markdown 存进 text，再清空。不进 YAML / .md。
     #[serde(skip)]
     pub edit_rich: Option<crate::ui::rich_edit::RichText>,
     /// 运行时：无选区按 B/I/删除线后的「待输入样式」，记事本式状态机。
@@ -315,7 +409,7 @@ pub struct Note {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_free_pos, first_note_pos, rects_overlap, Note, NoteColor};
+    use super::{find_free_pos, first_note_pos, rects_overlap, InkPreset, Note, NoteColor};
     use egui::Color32;
 
     fn overlap(a: [f32; 2], b: [f32; 2]) -> bool {
@@ -407,16 +501,73 @@ mod tests {
     }
 
     #[test]
-    fn four_colors_use_google_500_palette() {
-        assert_eq!(NoteColor::Yellow.paper(), Color32::from_rgb(252, 225, 116));
-        assert_eq!(NoteColor::Green.paper(), Color32::from_rgb(180, 232, 198));
-        assert_eq!(NoteColor::Blue.paper(), Color32::from_rgb(176, 219, 250));
-        assert_eq!(NoteColor::Red.paper(), Color32::from_rgb(251, 198, 184));
+    fn legacy_red_color_deserializes_as_purple() {
+        let c: NoteColor = serde_yaml::from_str("Red").unwrap();
+        assert_eq!(c, NoteColor::Purple);
+    }
+
+    #[test]
+    fn retired_colors_deserialize_as_yellow() {
+        for old in ["Apricot", "Mint", "Oat", "Rose"] {
+            let c: NoteColor = serde_yaml::from_str(old).unwrap();
+            assert_eq!(c, NoteColor::Yellow, "legacy {old}");
+        }
+    }
+
+    #[test]
+    fn eight_colors_follow_preset_layout() {
+        assert_eq!(NoteColor::default(), NoteColor::Yellow);
+        assert_eq!(
+            NoteColor::all(),
+            [
+                NoteColor::Gold,
+                NoteColor::Tan,
+                NoteColor::Yellow,
+                NoteColor::Green,
+                NoteColor::Cobalt,
+                NoteColor::Berry,
+                NoteColor::Blue,
+                NoteColor::Purple,
+            ]
+        );
+        assert_eq!(NoteColor::Cobalt.paper(), Color32::from_rgb(0, 72, 155));
+        assert_eq!(NoteColor::Gold.paper(), Color32::from_rgb(251, 198, 65));
+        assert_eq!(NoteColor::Tan.paper(), Color32::from_rgb(185, 149, 106));
+        assert_eq!(NoteColor::Berry.paper(), Color32::from_rgb(166, 43, 67));
+        assert_eq!(NoteColor::Yellow.paper(), Color32::from_rgb(255, 232, 163));
+        assert_eq!(NoteColor::Green.paper(), Color32::from_rgb(46, 139, 132));
+        assert_eq!(NoteColor::Blue.paper(), Color32::from_rgb(198, 225, 244));
+        assert_eq!(NoteColor::Purple.paper(), Color32::from_rgb(222, 213, 242));
+        assert_eq!(NoteColor::Berry.format_bar(), Color32::from_rgb(156, 40, 63));
+        assert_eq!(NoteColor::Berry.border(), Color32::from_rgb(141, 37, 57));
+        assert_eq!(NoteColor::Cobalt.format_bar(), Color32::from_rgb(0, 68, 146));
+        assert_eq!(NoteColor::Tan.border(), Color32::from_rgb(157, 127, 90));
         for c in NoteColor::all() {
-            assert_eq!(c.ink(), Color32::BLACK);
+            assert_eq!(
+                c.ink(),
+                if matches!(c, NoteColor::Cobalt | NoteColor::Berry) {
+                    Color32::WHITE
+                } else {
+                    Color32::BLACK
+                }
+            );
             assert_eq!(c.chip(), c.paper());
         }
-        assert_eq!(NoteColor::all().len(), 4);
+    }
+
+    #[test]
+    fn three_ink_presets_include_black_default() {
+        assert_eq!(InkPreset::default(), InkPreset::Black);
+        assert_eq!(InkPreset::Black.rgb(), [0, 0, 0]);
+        assert_eq!(InkPreset::Indigo.rgb(), [35, 57, 91]);
+        assert_eq!(InkPreset::Ivory.rgb(), [255, 246, 232]);
+        assert_eq!(InkPreset::Ivory.button_text_color(), Color32::BLACK);
+        assert_eq!(InkPreset::Indigo.button_text_color(), Color32::WHITE);
+        assert_eq!(InkPreset::all().len(), 3);
+        for p in InkPreset::all() {
+            assert_eq!(InkPreset::from_rgb(p.rgb()), Some(p));
+        }
+        assert_eq!(InkPreset::from_rgb([1, 2, 3]), None);
     }
 }
 
@@ -433,11 +584,16 @@ pub fn now_sec() -> u64 {
     now_ms() / 1000
 }
 
+fn default_title() -> String {
+    "无标题".to_owned()
+}
+
 impl Note {
-    /// 新建一张便签，带一张默认「无标题」标签页。
+    /// 新建一张便签，标题「无标题」、正文为空。
     pub fn new(id: String, color: NoteColor, pos: [f32; 2]) -> Self {
         Self {
             id,
+            title: default_title(),
             color,
             pos,
             size: [413.0, 333.0],
@@ -445,10 +601,10 @@ impl Note {
             hidden: false,
             topmost: false,
             modified: now_ms(),
-            tabs: vec![Tab::new("无标题")],
+            legacy_tabs: Vec::new(),
             style: NoteStyle::default(),
             content_visible: true,
-            active_tab: 0,
+            text: String::new(),
             mode: Mode::Display,
             pointer_inside: false,
             needs_geometry: true,
@@ -463,22 +619,12 @@ impl Note {
         format!("SliPin::Note::{}", self.id)
     }
 
-    // ---- 当前标签页的便捷访问 ----
-    pub fn tab(&self) -> &Tab {
-        self.tabs.get(self.active_tab).or_else(|| self.tabs.first()).expect("note 至少有一张标签页")
-    }
-
-    pub fn tab_mut(&mut self) -> &mut Tab {
-        let i = self.active_tab.min(self.tabs.len().saturating_sub(1));
-        &mut self.tabs[i]
-    }
-
     pub fn text(&self) -> &str {
-        &self.tab().text
+        &self.text
     }
 
     pub fn text_mut(&mut self) -> &mut String {
-        &mut self.tab_mut().text
+        &mut self.text
     }
 
     /// 更新修改时间。
@@ -504,7 +650,7 @@ impl Note {
         Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), a)
     }
 
-    /// 标题条用的摘要：取当前标签第一行非空文本，去掉常见 Markdown 标记。
+    /// 标题条用的摘要：取正文第一行非空文本，去掉常见 Markdown 标记。
     pub fn summary(&self) -> String {
         let line = self
             .text()
