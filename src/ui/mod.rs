@@ -5,20 +5,48 @@ pub mod about_view;
 pub mod editor_view;
 pub mod fonts;
 pub mod help_view;
+pub mod holiday_view;
 pub mod hotkeys;
 pub mod icon_paths;
 pub mod icons;
 pub mod markdown;
 pub mod menu;
 pub mod note_view;
+pub mod reminder_popup;
 pub mod reminder_view;
 pub mod rich_edit;
 pub mod scene_view;
 pub mod settings_view;
 pub mod table_edit;
 pub mod trash_view;
+pub mod update_view;
+pub mod viewport_fit;
 
 use crate::note::NoteColor;
+use egui::Color32;
+
+/// 行内提醒标记（`@时间 [重复规则]`）的弱化字号比与最小字号：
+/// 展示态、编辑态与提醒清单共用，标记清楚可读但不抢正文风头。
+pub const REMINDER_MARK_SIZE_RATIO: f32 = 0.78;
+pub const REMINDER_MARK_MIN_SIZE: f32 = 10.5;
+
+/// 提醒标记字号：随正文与全局缩放同比缩小，设下限防极端缩放下糊掉。
+pub fn reminder_mark_font_size(body_size: f32) -> f32 {
+    (body_size * REMINDER_MARK_SIZE_RATIO).max(REMINDER_MARK_MIN_SIZE)
+}
+
+/// 提醒标记墨色：浅纸黑墨降到 55% 不透明度呈柔灰；
+/// 深纸白墨降到 80%，保证钴蓝/酒红纸面上仍清晰。
+pub fn reminder_mark_color(ink: Color32) -> Color32 {
+    let light_ink = ink.r() > 128 || ink.g() > 128 || ink.b() > 128;
+    ink.gamma_multiply(if light_ink { 0.80 } else { 0.55 })
+}
+
+/// 提醒清单里重复规则徽标的弱化蓝：在正文弱色上混入少量蓝，
+/// 保留「循环」辨识度但不像原亮蓝那样抢眼。
+pub fn reminder_rule_color(ink: Color32) -> Color32 {
+    reminder_mark_color(ink).lerp_to_gamma(Color32::from_rgb(48, 110, 170), 0.35)
+}
 
 /// 编辑态右键菜单的编辑命令：菜单画在独立视口，需经 ctx data 送回便签视口的 TextEdit。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,6 +56,23 @@ pub enum EditCommand {
     Cut,
     Paste,
     SelectAll,
+}
+
+/// 二级子菜单种类：语言 / 便签颜色 / 添加到便签场景，共用同一套独立视口白卡。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubmenuKind {
+    Language,
+    Color,
+    Scene,
+}
+
+/// 二级子菜单的打开请求：作用便签 + 屏幕坐标。
+#[derive(Clone, Debug)]
+pub(crate) struct SubmenuTarget {
+    pub kind: SubmenuKind,
+    /// Color / Scene 作用的便签 id；Language 为空串。
+    pub note_id: String,
+    pub pos: [f32; 2],
 }
 
 /// 对话框窗口专用的标题栏 frame：把 title_frame 顶部内边距归零。
@@ -69,6 +114,8 @@ pub enum NoteAction {
     HideAll,
     /// 锁定 / 解除锁定到桌面。
     SetLocked(String, bool),
+    /// 临时提起态退回桌面：还原原坐标并压回桌面底层，不改 locked 存档。
+    ExitPeek,
     /// 窗口置顶开关。
     SetTopmost(String, bool),
     /// 切换便签颜色。
@@ -96,9 +143,16 @@ pub enum NoteAction {
     // ---- 便签标题 ----
     /// 重命名便签（便签 id、新标题）。
     RenameNote(String, String),
+    /// 点击左上角便签名：直接打开该便签的重命名输入态。
+    StartRename(String),
     // ---- 行内提醒 ----
     /// 在指定正文行写入或清除 `@时间`（Unix 秒；None 表示清除该行）。
-    SetLineReminder(String, usize, Option<u64>),
+    /// `repeat` 为 Some 时写入 `@锚点 <规则>` 循环标记；
+    /// 末位 `focus_minutes` 为 true 时，写入后把便签切到编辑态并选中标记里的两位分钟，
+    /// 方便直接改分钟（提醒清单里的相对/次日预设用）。
+    SetLineReminder(String, usize, Option<u64>, bool, Option<crate::reminder::Recurrence>),
+    /// 去掉指定行的重复规则尾巴，保留绝对锚点（退化为一次性提醒）。
+    StopRecurrence(String, usize),
     /// 打开自定义日期时间选择器（目标便签 id、行号）。
     OpenCustomReminder(String, usize),
     /// 打开提醒清单汇总窗口（触发铃铛的便签 id、光标行号）。
@@ -107,6 +161,12 @@ pub enum NoteAction {
     FocusReminder(String, usize),
     /// 清除指定便签某行上的 `@时间` 标记。
     ClearLineReminder(String, usize),
+    /// 确认已接收当前提醒弹窗中的全部条目（写入 fired，不再重复弹）。
+    ReminderAcknowledge,
+    /// 当前提醒弹窗中的全部条目按「稍后提醒时长」顺延重响。
+    ReminderSnooze,
+    /// 汇总弹窗中仅对某一条执行「稍后提醒」。
+    ReminderSnoozeOne(String, u64, usize),
     // ---- 编辑辅助 ----
     /// 字体缩放步数（每步 10%，Windows 记事本规则：Ctrl+滚轮 / Ctrl+±）。
     FontZoom(i32),
@@ -131,6 +191,8 @@ pub enum NoteAction {
     OpenSettings(String),
     /// 打开「快捷键设置」窗口。
     OpenShortcuts,
+    /// 打开「节假日设置」窗口（全局，编辑 holidays.yaml）。
+    OpenHolidays,
     /// 打开「使用说明」窗口。
     OpenHelp,
     /// 打开「关于」窗口。
@@ -138,8 +200,12 @@ pub enum NoteAction {
     // ---- 便签场景 ----
     /// 打开「便签场景」管理窗口。
     OpenSceneManager,
-    /// 打开第 N 组场景（0..3，对应 Ctrl+Alt+1~4）。
+    /// 打开/收起第 N 组场景（0..4，对应 Ctrl+Alt+1~5，同键切换）。
     OpenScene(usize),
+    /// 设置「呼出场景时隐藏其他便签」开关。
+    SetHideOthersOnOpen(bool),
+    /// 收起第 N 组场景前确认是否用当前状态刷新快照（idx、是否刷新并收起）。
+    ConfirmSceneSnapshot(usize, bool),
     /// 用当前便签的勾选状态保存第 N 组场景快照。
     SaveScene(usize),
     /// 清空第 N 组场景。
@@ -152,4 +218,19 @@ pub enum NoteAction {
     ToggleNoteInScene(String, usize),
     /// 编辑态右键菜单的编辑命令，跨视口送回便签 TextEdit 执行。
     EditCommand(String, crate::ui::EditCommand),
+    // ---- 自动更新 ----
+    /// 检查新版本（manual=true 时失败给出提示）。
+    CheckUpdate(bool),
+    /// 下载并校验新版本，随后启动 helper 替换 exe。
+    StartUpdateDownload(crate::update::ReleaseInfo),
+    /// 取消正在进行的更新下载，丢弃旧代次的落盘结果。
+    CancelUpdateDownload,
+    /// 设置「自动检查更新」开关并写盘。
+    SetAutoCheckUpdate(bool),
+    /// 跳过指定版本并写盘。
+    SkipUpdateVersion(String),
+    /// 本次会话稍后再提醒更新。
+    SnoozeUpdate,
+    /// 关闭一次性更新提示。
+    DismissUpdateNotice,
 }

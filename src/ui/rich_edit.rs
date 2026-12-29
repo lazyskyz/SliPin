@@ -584,6 +584,14 @@ pub fn edit_job(
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap_width;
     let base = TextFormat::simple(font_id.clone(), ink);
+    // 与展示态同一套标记识别口径，编辑态里 `@时间 [重复规则]` 同样弱化。
+    let mut in_mark = vec![false; rich.plain.chars().count()];
+    let mark_len = in_mark.len();
+    for (a, b) in crate::reminder::inline_marker_char_ranges(&rich.plain, crate::note::now_sec()) {
+        for v in in_mark.iter_mut().take(b.min(mark_len)).skip(a.min(mark_len)) {
+            *v = true;
+        }
+    }
     for (idx, ch) in rich.plain.chars().enumerate() {
         let s = rich.styles.get(idx).cloned().unwrap_or_default();
         let mut f = base.clone();
@@ -605,6 +613,10 @@ pub fn edit_job(
         if !s.link.is_empty() {
             f.color = Color32::from_rgb(70, 130, 220);
             f.underline = Stroke::new(1.0, f.color);
+        }
+        if in_mark[idx] {
+            f.font_id.size = crate::ui::reminder_mark_font_size(f.font_id.size);
+            f.color = crate::ui::reminder_mark_color(f.color);
         }
         if line_spacing > 1.0 {
             f.line_height = Some((row_ratio * f.font_id.size * line_spacing).round());
@@ -894,7 +906,7 @@ fn strip_any_marker(line: &str) -> &str {
 
 /// 删除线与任务完成态联动：在选区涉及的行上把 `- [ ] ` ↔ `- [x] ` 同步切换。
 /// done=true（加删除线）→ 勾选 ✔；done=false（取消删除线）→ 退回 ⭕。
-/// 供底部删除线按钮与 Ctrl+Shift+X 快捷键共用。
+/// 供底部删除线按钮与 Ctrl+Shift+G 快捷键共用。
 pub fn toggle_task_done(rich: &mut RichText, a: usize, b: usize, done: bool) {
     let n = rich.plain.chars().count();
     if n == 0 {
@@ -1306,5 +1318,22 @@ mod tests {
         p.toggle(StyleKind::Italic, false);
         assert!(p.is_on(StyleKind::Bold), "切斜体不应影响粗体锁定");
         assert!(p.is_on(StyleKind::Italic));
+    }
+
+    #[test]
+    fn edit_job_mutes_inline_reminder_marker() {
+        let rich = RichText {
+            plain: "交报表 @2026-12-29 09:00 每天 备注".to_owned(),
+            styles: vec![CharStyle::default(); "交报表 @2026-12-29 09:00 每天 备注".chars().count()],
+        };
+        let job = edit_job(&rich, FontId::proportional(18.0), Color32::BLACK, 400.0, 1.0, 1.3);
+        assert_eq!(job.text, rich.plain, "编辑态不得改动原文");
+        let body = &job.sections[0];
+        assert!((body.format.font_id.size - 18.0).abs() < 0.01);
+        let mark = job.sections.iter()
+            .find(|s| job.text[s.byte_range.start.0..s.byte_range.end.0].contains("@2026"))
+            .expect("标记节应存在");
+        assert_eq!(mark.format.font_id.size, crate::ui::reminder_mark_font_size(18.0));
+        assert_eq!(mark.format.color, crate::ui::reminder_mark_color(Color32::BLACK));
     }
 }

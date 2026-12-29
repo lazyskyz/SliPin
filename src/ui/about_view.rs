@@ -1,6 +1,5 @@
 //! 「关于 SliPin」窗口：居中极简式（B 方案）。
 
-use crate::ui::NoteAction;
 use egui::RichText;
 
 const ABOUT_ICON: &[u8] = include_bytes!("../../resources/about_icon.png");
@@ -9,7 +8,6 @@ const INK: egui::Color32 = egui::Color32::from_rgb(31, 41, 55);
 const MUTED: egui::Color32 = egui::Color32::from_rgb(120, 130, 142);
 const SUBTLE: egui::Color32 = egui::Color32::from_rgb(140, 148, 158);
 const COBALT: egui::Color32 = egui::Color32::from_rgb(0, 72, 155);
-const BORDER: egui::Color32 = egui::Color32::from_rgb(214, 219, 226);
 
 /// 解码并缓存嵌入的 PNG 图标；egui 0.38 默认不注册 PNG loader，
 /// 因此直接用 eframe 自带的 PNG 解码生成为纹理。
@@ -29,9 +27,15 @@ fn icon_texture(ctx: &egui::Context) -> egui::TextureHandle {
     tex
 }
 
-/// 返回 true 表示应关闭「关于」窗口（点了「使用说明」）。
-pub fn show(w: &mut egui::Ui, actions: &mut Vec<NoteAction>) -> bool {
-    let mut close = false;
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AboutAction {
+    pub check_clicked: bool,
+    pub auto_check_changed: bool,
+}
+
+/// 渲染居中的品牌、版本与署名信息；使用说明入口统一放在齿轮菜单。
+pub fn show(w: &mut egui::Ui, auto_check: &mut bool) -> AboutAction {
+    let mut action = AboutAction::default();
     let tex = icon_texture(w.ctx());
     w.vertical_centered(|w| {
         w.set_max_width(300.0);
@@ -71,15 +75,14 @@ pub fn show(w: &mut egui::Ui, actions: &mut Vec<NoteAction>) -> bool {
                 .color(COBALT),
             "https://github.com/lazyskyz/SliPin",
         );
-        w.add_space(4.0);
-        let btn = egui::Button::new(
-            RichText::new(crate::i18n::t("使用说明")).size(12.0).color(INK),
-        )
-        .stroke(egui::Stroke::new(1.0, BORDER));
-        if w.add_sized([92.0, 28.0], btn).clicked() {
-            close = true;
-            actions.push(NoteAction::OpenHelp);
+        w.add_space(6.0);
+        if w.checkbox(auto_check, crate::i18n::t("自动检查更新")).changed() {
+            action.auto_check_changed = true;
         }
+        if w.button(RichText::new(crate::i18n::t("检查更新")).size(11.5).color(COBALT)).clicked() {
+            action.check_clicked = true;
+        }
+        w.add_space(2.0);
     });
-    close
+    action
 }

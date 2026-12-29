@@ -15,7 +15,7 @@ use crate::store::{default_binding, is_fixed_action, KeyBinding, KeyBindings, Pe
 use crate::ui::rich_edit::{self, StyleKind};
 use crate::ui::NoteAction;
 use egui::widgets::text_edit::TextEditState;
-use egui::{Context, Event, Id, Key, Modifiers, Ui};
+use egui::{Context, Event, Id, Key, Modifiers, Sense, Ui};
 
 /// 键位配置在 egui Context 里的存放位置。app 启动时注入，改绑后原地更新；
 /// 放在 ctx data 而非逐视口传参，是因为 immediate viewport 之间共享同一个 ctx。
@@ -248,6 +248,20 @@ pub struct RebindState {
     pub open: bool,
     pub capturing: Option<String>,
     pub message: String,
+    /// 「临时提起便签」区块中当前展开的选择/输入行。
+    peek_editing: Option<PeekField>,
+}
+
+/// 临时提起便签的三个可编辑字段（与上方改绑行同构：整行命中、点击弹面板）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PeekField {
+    DoubleKey,
+    WindowMs,
+    RestoreKey,
+}
+
+fn peek_ms_draft_id() -> Id {
+    Id::unique("slipin_peek_ms_draft")
 }
 
 fn rebind_id() -> Id {
@@ -273,6 +287,28 @@ fn is_modifier_key(k: Key) -> bool {
 
 /// 每一帧在 handle 开头调用：捕获状态下取第一个非修饰键作为新键位。
 /// 同时检测与其它动作的冲突（同键名 + 同修饰键组合）。
+/// 查找与 `binding` 完全撞键的其它动作，返回其显示名。
+fn find_conflict(bindings: &KeyBindings, action_id: &str, binding: &KeyBinding) -> Option<String> {
+    bindings
+        .bindings
+        .iter()
+        .find(|(id, b)| {
+            *id != action_id
+                && b.key == binding.key
+                && b.ctrl == binding.ctrl
+                && b.shift == binding.shift
+                && b.alt == binding.alt
+        })
+        .map(|(id, _)| {
+            ACTION_DEFS
+                .iter()
+                .find(|d| d.id == id)
+                .map(|d| d.label)
+                .unwrap_or(id)
+                .to_owned()
+        })
+}
+
 fn capture_rebind(ctx: &Context) {
     let mut state = rebind_state(ctx);
     let Some(action_id) = state.capturing.clone() else { return };
@@ -300,14 +336,17 @@ fn capture_rebind(ctx: &Context) {
         alt: mods.alt,
     };
 
+    // 系统全局热键由 Win32 RegisterHotKey 独占，不可改绑。
+    if is_reserved_global_binding(&binding) {
+        state.capturing = None;
+        state.message = crate::i18n::t("全局热键不可改绑，请换一个组合").to_owned();
+        set_rebind_state(ctx, state);
+        return;
+    }
+
     // 冲突检测：其它动作若用了完全相同的键+修饰键，拒绝并提示。
     let bindings = current_bindings(ctx);
-    let conflict = bindings.bindings.iter().find(|(id, b)| {
-        *id != &action_id && b.key == binding.key
-            && b.ctrl == binding.ctrl && b.shift == binding.shift && b.alt == binding.alt
-    }).map(|(id, _)| {
-        ACTION_DEFS.iter().find(|d| d.id == id).map(|d| d.label).unwrap_or(id).to_owned()
-    });
+    let conflict = find_conflict(&bindings, &action_id, &binding);
 
     if let Some(other) = conflict {
         state.message = crate::i18n::fmt("与「{}」冲突，请换一个组合", &[&other]);
@@ -324,6 +363,34 @@ fn capture_rebind(ctx: &Context) {
     set_rebind_state(ctx, state);
     // 通知 app 写盘。
     ctx.data_mut(|d| d.insert_temp(Id::unique("slipin_rebind_dirty"), true));
+}
+
+/// 系统全局热键（Win32 RegisterHotKey 独占）：Ctrl+Alt+N / Ctrl+Shift+S / Ctrl+Alt+1~5。
+pub fn is_reserved_global_binding(b: &KeyBinding) -> bool {
+    let key = b.key.to_ascii_uppercase();
+    if b.ctrl && b.alt && !b.shift
+        && (key == "N" || matches!(key.as_str(), "1" | "2" | "3" | "4" | "5"))
+    {
+        return true;
+    }
+    b.ctrl && b.shift && !b.alt && key == "S"
+}
+
+/// 快捷键设置窗口正处于改绑捕获态。
+pub fn is_capturing(ctx: &Context) -> bool {
+    rebind_state(ctx).capturing.is_some()
+}
+
+/// 全局热键被系统消费时 egui 收不到按键事件；由 App 层轮询到热键后
+/// 若仍在改绑捕获态，显式拒绝并提示，避免静默卡住。
+pub fn reject_global_hotkey(ctx: &Context) {
+    let mut state = rebind_state(ctx);
+    if state.capturing.is_some() {
+        state.capturing = None;
+        state.message = crate::i18n::t("全局热键不可改绑，请换一个组合").to_owned();
+        set_rebind_state(ctx, state);
+        ctx.request_repaint();
+    }
 }
 
 /// app 每帧检查：改绑发生后为 true（需写盘），读后自动清除。
@@ -540,7 +607,7 @@ pub fn show_dialog(ui: &mut Ui, note: &mut Note, actions: &mut Vec<NoteAction>) 
     };
     let vctx = ctx.clone();
     egui::Window::new(title)
-        .id(Id::unique(("ds_hotkey_dialog", note_id.as_str())))
+        .id(Id::unique(("slipin_hotkey_dialog", note_id.as_str())))
         .collapsible(false)
         .resizable(false)
         .default_size([330.0, 130.0])
@@ -594,6 +661,170 @@ pub fn show_dialog(ui: &mut Ui, note: &mut Note, actions: &mut Vec<NoteAction>) 
     }
 }
 
+/// 设置窗口快捷键提示距行右端的内边距：右键菜单无滚动条可用 2px，
+/// 设置窗口带竖向滚动条，必须多留白，避免滑线压住快捷键末尾字母。
+const SETTINGS_HINT_PAD: f32 = 12.0;
+
+/// 竖向滚动条专用通道宽度（含滑线与间距），从行宽外额外让出，
+/// 使滚动条不再叠在行内容上。
+const SCROLL_GUTTER: f32 = 18.0;
+
+/// 由实测的最长标签/提示宽度推导整行与窗口宽度。
+/// 返回 `(hint_col_w, row_w, win_max_width)`：
+/// - `hint_col_w` 按最长键位实测，避免 `Ctrl+Shift+Delete` 挤占标签与「重置」列；
+/// - `row_w` 右端含 `SETTINGS_HINT_PAD` 留白；
+/// - `win_max_width` 在内容宽度外再让出 `SCROLL_GUTTER` 给滚动条通道
+///   （窗口左右 frame 各 8px，合计 16px）。
+fn settings_row_width(label_w: f32, max_hint_w: f32) -> (f32, f32, f32) {
+    let reset_w: f32 = 48.0;
+    let hint_col_w = max_hint_w.ceil() + 4.0;
+    let row_w = (label_w + 20.0 + reset_w + 6.0 + hint_col_w + SETTINGS_HINT_PAD + 4.0)
+        .max(260.0);
+    let win_max_width = row_w + 16.0 + SCROLL_GUTTER;
+    (hint_col_w, row_w, win_max_width)
+}
+
+/// 设置窗口的整行控件：左绘主文字 + 右列弱色提示（与便签右键菜单同构）。
+/// 返回 (行矩形, 行点击, 重置点击)。快捷键改绑行与「临时提起便签」三行共用。
+fn draw_settings_row(
+    ui: &mut Ui,
+    row_w: f32,
+    label: &str,
+    value: &str,
+    active: bool,
+    changed: bool,
+    reset_id: &str,
+    font_btn: &egui::FontId,
+    font_small: &egui::FontId,
+    hint_col_w: f32,
+    reset_w: f32,
+    hint_pad: f32,
+) -> (egui::Rect, bool, bool) {
+    let pad = crate::ui::menu::MENU_TEXT_PAD;
+    let resp = ui.add_sized(
+        [row_w, crate::ui::menu::MENU_ROW_H],
+        egui::Button::selectable(active, ""),
+    );
+    let rect = resp.rect;
+    let ink = ui.visuals().text_color();
+    ui.painter().text(
+        egui::pos2(rect.min.x + pad, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label.to_owned(),
+        font_btn.clone(),
+        ink,
+    );
+    let hint_color = crate::ui::menu::hint_color(ink, active);
+    ui.painter().text(
+        egui::pos2(rect.max.x - hint_pad, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        value.to_owned(),
+        font_small.clone(),
+        hint_color,
+    );
+    let mut reset_clicked = false;
+    if changed {
+        let rrect = egui::Rect::from_min_size(
+            egui::pos2(
+                rect.max.x - hint_pad - hint_col_w - 6.0 - reset_w,
+                rect.center().y - 10.0,
+            ),
+            egui::vec2(reset_w, 20.0),
+        );
+        let r = ui.interact(
+            rrect,
+            Id::unique(("slipin_row_reset", reset_id)),
+            Sense::click(),
+        );
+        if r.hovered() {
+            ui.painter().rect_filled(rrect, 4.0, ui.visuals().widgets.hovered.bg_fill);
+        }
+        let r_ink = if r.hovered() { ink } else { hint_color };
+        ui.painter().text(
+            rrect.center(),
+            egui::Align2::CENTER_CENTER,
+            crate::i18n::t("重置").to_owned(),
+            font_small.clone(),
+            r_ink,
+        );
+        reset_clicked = r.clicked();
+    }
+    (rect, resp.clicked() && !reset_clicked, reset_clicked)
+}
+
+/// 「临时提起便签」行点击后展开的行内选择/输入面板。
+/// 选项列表复用语言子菜单的矢量勾行；滚动区与 DragValue 都在设置窗口流内，
+/// 随对话框视口一起自适应高度，不受 detached 弹窗坐标与裁切影响。
+/// 返回 Some 表示用户选中了新值，None 表示仍在编辑/取消。
+fn peek_field_editor(
+    ui: &mut Ui,
+    field: PeekField,
+    width: f32,
+    bindings: &KeyBindings,
+) -> Option<PeekConfig> {
+    let mut picked = None;
+    let row_w = width - 12.0;
+    egui::Frame::default()
+        .fill(ui.visuals().widgets.noninteractive.bg_fill)
+        .stroke(egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::same(4))
+        .show(ui, |ui| {
+            ui.set_min_width(width - 4.0);
+            ui.style_mut().spacing.item_spacing = egui::vec2(2.0, 2.0);
+            match field {
+                PeekField::DoubleKey => {
+                    for &k in crate::store::PEEK_DOUBLE_KEYS {
+                        if crate::ui::menu::checked_menu_row(
+                            ui, k, bindings.peek.double_key == k, true, row_w,
+                        ).clicked() {
+                            let mut p = bindings.peek.clone();
+                            p.double_key = k.to_owned();
+                            picked = Some(p);
+                        }
+                    }
+                }
+                PeekField::RestoreKey => {
+                    egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                        for &k in crate::store::PEEK_RESTORE_KEYS {
+                            let label = peek_restore_label(k);
+                            if crate::ui::menu::checked_menu_row(
+                                ui, &label, bindings.peek.restore_key == k, true, row_w,
+                            ).clicked() {
+                                let mut p = bindings.peek.clone();
+                                p.restore_key = k.to_owned();
+                                picked = Some(p);
+                            }
+                        }
+                    });
+                }
+                PeekField::WindowMs => {
+                    let mut draft = ui.ctx().data(|d| d.get_temp::<u32>(peek_ms_draft_id()))
+                        .unwrap_or(bindings.peek.window_ms);
+                    let mut confirm = false;
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut draft)
+                            .range(150..=1500).speed(10).suffix(" ms"));
+                        ui.add_space(10.0);
+                        if ui.button(crate::i18n::t("确定")).clicked() {
+                            confirm = true;
+                        }
+                    });
+                    if ui.input(|i| i.key_pressed(Key::Enter)) {
+                        confirm = true;
+                    }
+                    ui.ctx().data_mut(|d| d.insert_temp(peek_ms_draft_id(), draft));
+                    if confirm {
+                        let mut p = bindings.peek.clone();
+                        p.window_ms = draft;
+                        picked = Some(p.sanitized());
+                    }
+                }
+            }
+        });
+    picked
+}
+
 /// 快捷键设置弹窗：按分组列出所有可改绑动作。由 app 在根 UI 每帧调用。
 /// 返回 (是否请求关闭, 窗口实际矩形)：矩形供对话框视口回写尺寸、贴合窗口。
 pub fn show_settings_window(ctx: &Context) -> (bool, Option<egui::Rect>) {
@@ -602,8 +833,14 @@ pub fn show_settings_window(ctx: &Context) -> (bool, Option<egui::Rect>) {
         return (false, None);
     }
     // 改绑捕获：设置窗口有焦点，在这里读这一帧按下的键（便签视口读不到）。
+    let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let sub_capturing = state.capturing.is_some() || state.peek_editing.is_some();
     capture_rebind(ctx);
     state = rebind_state(ctx); // 捕获可能改了 message/capturing，重新读。
+    // 非改绑/非字段编辑态下，Esc 取消并关闭快捷键设置窗口（与其余弹窗统一）。
+    if esc_pressed && !sub_capturing {
+        state.open = false;
+    }
 
     // 先摘出要在闭包里用的值，避免同时借用 state.open 的 &mut。
     let mut open = state.open;
@@ -615,143 +852,220 @@ pub fn show_settings_window(ctx: &Context) -> (bool, Option<egui::Rect>) {
     let mut reset_action: Option<String> = None;
     let mut new_peek: Option<PeekConfig> = None;
     let mut reset_peek = false;
+    let mut peek_editing = state.peek_editing;
 
+    // 与便签右键菜单同一套「左主文字 + 右列弱色提示」整行布局：
+    // 行宽按当前语言的最长标签自适应，不出现固定 150px 标签列的大片空白。
+    let style = ctx.style_of(ctx.theme());
+    let main_font = egui::TextStyle::Button.resolve(&style);
+    let small_font = egui::TextStyle::Small.resolve(&style);
+    let measure = |s: &str, font: &egui::FontId| -> f32 {
+        ctx.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::WHITE).size().x)
+    };
+    let mut max_label = 0.0_f32;
+    for def in ACTION_DEFS {
+        if !is_fixed_action(def.id) {
+            max_label = max_label.max(measure(&crate::i18n::t(def.label), &main_font));
+        }
+    }
+    for s in ["双击提起键", "双击间隔", "退回桌面键"] {
+        max_label = max_label.max(measure(&crate::i18n::t(s), &main_font));
+    }
+    let label_w = max_label + 8.0;
+
+    // 右列提示按当前语言与当前实际键位实测：包含最长组合键（Ctrl+Shift+Delete）、
+    // 改绑捕获提示、以及「临时提起便签」三行的值，避免固定 80px 列宽把长键位挤到左侧。
+    let mut max_hint = 0.0_f32;
+    for def in ACTION_DEFS {
+        if !is_fixed_action(def.id) {
+            let b = bindings.bindings.get(def.id).cloned().unwrap_or_else(|| {
+                KeyBinding::new(def.key, def.ctrl, def.shift, def.alt)
+            });
+            max_hint = max_hint.max(measure(&binding_label(&b), &small_font));
+        }
+    }
+    max_hint = max_hint.max(measure(&crate::i18n::t("按下按键…"), &small_font));
+    max_hint = max_hint.max(measure(&bindings.peek.double_key, &small_font));
+    max_hint = max_hint.max(measure(&format!("{} ms", bindings.peek.window_ms), &small_font));
+    max_hint = max_hint.max(measure(&peek_restore_label(&bindings.peek.restore_key), &small_font));
+    let (hint_col_w, row_w, win_max_width) = settings_row_width(label_w, max_hint);
+    let reset_w = 48.0;
+    let font_btn = main_font.clone();
+    let font_small = small_font.clone();
+
+    let work_h = crate::ui::viewport_fit::work_area([0.0, 0.0]).0[3];
     let win_resp = egui::Window::new(crate::i18n::t("快捷键设置"))
         .id(Id::unique("slipin_shortcut_settings"))
         .collapsible(false)
-        // 宽度贴合内容：原先写死 460，内容只占约 180，右侧空出一大片。
-        // auto_sized 内部会把 default_size 设为无穷大并关闭手动 resize，
-        // 窗口宽度随最长一行（加「恢复默认」按钮）自动伸缩。
         .auto_sized()
+        // 行宽 + 左右 frame 16px + 滚动条专用通道：滑线不叠在行内容上。
+        .max_width(win_max_width)
+        .max_height((work_h - 16.0).max(260.0))
         .frame(crate::ui::dialog_window_frame(ctx))
         .title_frame(crate::ui::dialog_title_frame(ctx))
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .open(&mut open)
         .show(ctx, |ui| {
-            // 动态提示：与按钮实际显示的内容对齐——按钮上就是当前键位，
-            // 点它即进入改绑，所以提示不再提一个并不存在的「改绑」按钮。
             let hint = if capturing.is_some() {
                 crate::i18n::t("请按下新的组合键（Esc 取消）")
             } else {
-                crate::i18n::t("点右侧键位按钮即可改绑")
+                crate::i18n::t("点任意一行即可改绑键位")
             };
             ui.label(egui::RichText::new(hint).small());
+            ui.label(egui::RichText::new(crate::i18n::t(
+                "全局热键（新建/显示全部/场景）不可改绑",
+            )).small());
             if !msg.is_empty() {
                 ui.label(egui::RichText::new(&msg).small().italics());
             }
             ui.separator();
 
-            egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+            // 整行命中 + 左绘主文字 + 右列弱色键位，与右键菜单同构。
+            // 仅当键位与默认不同时，在键位左侧的预留列画一个弱色「重置」。
+            let menu_row = |ui: &mut Ui,
+                            label: &str,
+                            key: &str,
+                            active: bool,
+                            changed: bool,
+                            reset_id: &str,
+                            reset_action: &mut Option<String>|
+             -> bool {
+                let (_rect, row_clicked, reset_clicked) = draw_settings_row(
+                    ui, row_w, label, key, active, changed, reset_id,
+                    &font_btn, &font_small, hint_col_w, reset_w, SETTINGS_HINT_PAD,
+                );
+                if reset_clicked {
+                    *reset_action = Some(reset_id.to_owned());
+                }
+                row_clicked
+            };
+
+            // 分组标题用普通 separator，不用 settings_view::section_title 的
+            // Separator::grow(5.0)——后者在 auto_sized 窗口下会把窗口宽度撑到视口上限。
+            let section_title = |ui: &mut Ui, label: &str| {
+                ui.label(egui::RichText::new(label).strong().size(15.0));
+                ui.separator();
+            };
+
+            // 列表高度随工作区封顶：150% 缩放下不会把窗口撑到任务栏外，
+            // 余量不足时由滚动区承接（标题栏 + 提示 + 双击提起区约占 250pt）。
+            let list_max_h = (work_h - 250.0).clamp(160.0, 460.0);
+            egui::ScrollArea::vertical().max_height(list_max_h).show(ui, |ui| {
                 let mut last_group = "";
                 for def in ACTION_DEFS {
                     // 常识性标准键位固定生效，不出现在改绑菜单中。
                     if is_fixed_action(def.id) { continue; }
                     if def.group != last_group {
                         last_group = def.group;
-                        crate::ui::settings_view::section_title(ui, crate::i18n::t(def.group));
+                        section_title(ui, &crate::i18n::t(def.group));
                     }
-                    ui.horizontal(|ui| {
-                        ui.set_min_width(320.0);
-                        // 标签列固定 150px，使键位按钮左边缘对齐。
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(150.0, 24.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.label(crate::i18n::t(def.label));
-                            },
-                        );
-                        let b = bindings.bindings.get(def.id).cloned().unwrap_or_else(|| {
-                            KeyBinding::new(def.key, def.ctrl, def.shift, def.alt)
-                        });
-                        let is_capturing = capturing.as_deref() == Some(def.id);
-                        let cap_text = if is_capturing {
-                            crate::i18n::t("按下按键…").to_owned()
-                        } else {
-                            binding_label(&b)
-                        };
-                        let btn = ui.button(cap_text);
-                        if !is_capturing {
-                            btn.clone().on_hover_text(crate::i18n::fmt("点击改绑「{}」", &[&crate::i18n::t(def.label)]));
-                        }
-                        if btn.clicked() {
-                            new_capturing = Some(def.id.to_owned());
-                            msg.clear();
-                        }
-                        // 「恢复默认」：仅当当前键位与默认不同时显示，贴右成列。
-                        let default_b = KeyBinding::new(def.key, def.ctrl, def.shift, def.alt);
-                        if b != default_b {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button(crate::i18n::t("恢复默认")).clicked() {
-                                    reset_action = Some(def.id.to_owned());
-                                }
-                            });
-                        }
+                    let b = bindings.bindings.get(def.id).cloned().unwrap_or_else(|| {
+                        KeyBinding::new(def.key, def.ctrl, def.shift, def.alt)
                     });
+                    let is_capturing = capturing.as_deref() == Some(def.id);
+                    let cap_text = if is_capturing {
+                        crate::i18n::t("按下按键…").to_owned()
+                    } else {
+                        binding_label(&b)
+                    };
+                    let default_b = KeyBinding::new(def.key, def.ctrl, def.shift, def.alt);
+                    if menu_row(
+                        ui, &crate::i18n::t(def.label), &cap_text, is_capturing,
+                        b != default_b, def.id, &mut reset_action,
+                    ) {
+                        new_capturing = Some(def.id.to_owned());
+                        peek_editing = None;
+                        msg.clear();
+                    }
                 }
             });
 
             // ---- 全局手势：双击修饰键临时提起已钉便签 ----
-            ui.separator();
-            crate::ui::settings_view::section_title(ui, crate::i18n::t("临时提起便签"));
+            // 与上方分组同构：只由 section_title 在标题下画一条分隔线。
+            section_title(ui, &crate::i18n::t("临时提起便签"));
+            // 两行短说明，避免 auto_sized 窗口被一句长文案撑宽。
             ui.label(egui::RichText::new(
-                crate::i18n::t("双击选定修饰键临时提起已钉便签，按退回键恢复桌面原位置")
+                crate::i18n::t("双击修饰键临时提起已钉便签")
             ).small());
-            let mut peek = bindings.peek.clone();
-            ui.horizontal(|ui| {
-                ui.set_min_width(320.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(150.0, 24.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| { ui.label(crate::i18n::t("双击提起键")); },
-                );
-                egui::ComboBox::from_id_salt("slipin_peek_double_key")
-                    .selected_text(peek.double_key.clone())
-                    .show_ui(ui, |ui| {
-                        for &k in crate::store::PEEK_DOUBLE_KEYS {
-                            ui.selectable_value(&mut peek.double_key, k.to_owned(), k);
-                        }
-                    });
-            });
-            ui.horizontal(|ui| {
-                ui.set_min_width(320.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(150.0, 24.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| { ui.label(crate::i18n::t("双击间隔")); },
-                );
-                ui.add(egui::DragValue::new(&mut peek.window_ms)
-                    .range(150..=1500).speed(10).suffix(" ms"));
-            });
-            ui.horizontal(|ui| {
-                ui.set_min_width(320.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(150.0, 24.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| { ui.label(crate::i18n::t("退回桌面键")); },
-                );
-                egui::ComboBox::from_id_salt("slipin_peek_restore_key")
-                    .selected_text(peek_restore_label(&peek.restore_key))
-                    .width(90.0)
-                    .show_ui(ui, |ui| {
-                        for &k in crate::store::PEEK_RESTORE_KEYS {
-                            ui.selectable_value(
-                                &mut peek.restore_key,
-                                k.to_owned(),
-                                peek_restore_label(k),
-                            );
-                        }
-                    });
-                if peek != PeekConfig::default() {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(crate::i18n::t("恢复默认")).clicked() {
-                            reset_peek = true;
-                        }
-                    });
+            ui.label(egui::RichText::new(
+                crate::i18n::t("按退回键恢复桌面原位置")
+            ).small());
+            let peek = bindings.peek.clone();
+            let peek_changed = peek != PeekConfig::default();
+            // 与上方改绑行完全同构：整行命中、左绘主文字、右列弱色值；
+            // 点击行在其下方展开选项/输入面板，不再内联 ComboBox / DragValue。
+            let (_, clicked, _) = draw_settings_row(
+                ui, row_w, &crate::i18n::t("双击提起键"), &peek.double_key,
+                peek_editing == Some(PeekField::DoubleKey), false, "",
+                &font_btn, &font_small, hint_col_w, reset_w, SETTINGS_HINT_PAD,
+            );
+            if clicked {
+                peek_editing = if peek_editing == Some(PeekField::DoubleKey) {
+                    None
+                } else {
+                    Some(PeekField::DoubleKey)
+                };
+                new_capturing = None;
+                msg.clear();
+            }
+            if peek_editing == Some(PeekField::DoubleKey) {
+                if let Some(p) = peek_field_editor(ui, PeekField::DoubleKey, row_w, &bindings) {
+                    new_peek = Some(p);
+                    msg = crate::i18n::t("已更新").to_owned();
+                    peek_editing = None;
+                } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+                    peek_editing = None;
                 }
-            });
-            if peek != bindings.peek {
-                new_peek = Some(peek.sanitized());
-                msg = crate::i18n::t("已更新").to_owned();
+            }
+            let (_, clicked, _) = draw_settings_row(
+                ui, row_w, &crate::i18n::t("双击间隔"), &format!("{} ms", peek.window_ms),
+                peek_editing == Some(PeekField::WindowMs), false, "",
+                &font_btn, &font_small, hint_col_w, reset_w, SETTINGS_HINT_PAD,
+            );
+            if clicked {
+                peek_editing = if peek_editing == Some(PeekField::WindowMs) {
+                    None
+                } else {
+                    Some(PeekField::WindowMs)
+                };
+                ctx.data_mut(|d| d.insert_temp(peek_ms_draft_id(), peek.window_ms));
+                new_capturing = None;
+                msg.clear();
+            }
+            if peek_editing == Some(PeekField::WindowMs) {
+                if let Some(p) = peek_field_editor(ui, PeekField::WindowMs, row_w, &bindings) {
+                    new_peek = Some(p);
+                    msg = crate::i18n::t("已更新").to_owned();
+                    peek_editing = None;
+                } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+                    peek_editing = None;
+                }
+            }
+            let (_, clicked, reset_clicked) = draw_settings_row(
+                ui, row_w, &crate::i18n::t("退回桌面键"), &peek_restore_label(&peek.restore_key),
+                peek_editing == Some(PeekField::RestoreKey), peek_changed, "peek",
+                &font_btn, &font_small, hint_col_w, reset_w, SETTINGS_HINT_PAD,
+            );
+            if reset_clicked {
+                reset_peek = true;
+                peek_editing = None;
+            } else if clicked {
+                peek_editing = if peek_editing == Some(PeekField::RestoreKey) {
+                    None
+                } else {
+                    Some(PeekField::RestoreKey)
+                };
+                new_capturing = None;
+                msg.clear();
+            }
+            if peek_editing == Some(PeekField::RestoreKey) {
+                if let Some(p) = peek_field_editor(ui, PeekField::RestoreKey, row_w, &bindings) {
+                    new_peek = Some(p);
+                    msg = crate::i18n::t("已更新").to_owned();
+                    peek_editing = None;
+                } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+                    peek_editing = None;
+                }
             }
         });
 
@@ -759,6 +1073,7 @@ pub fn show_settings_window(ctx: &Context) -> (bool, Option<egui::Rect>) {
     // 此时清掉改绑中间态，避免下次打开残留"按下按键…"提示。
     if !open {
         new_capturing = None;
+        peek_editing = None;
         msg.clear();
     }
 
@@ -766,9 +1081,15 @@ pub fn show_settings_window(ctx: &Context) -> (bool, Option<egui::Rect>) {
     if let Some(id) = reset_action {
         let mut b = current_bindings(ctx);
         if let Some(def) = ACTION_DEFS.iter().find(|d| d.id == id) {
-            b.bindings.insert(id.clone(), KeyBinding::new(def.key, def.ctrl, def.shift, def.alt));
-            set_bindings(ctx, b);
-            ctx.data_mut(|d| d.insert_temp(Id::unique("slipin_rebind_dirty"), true));
+            let binding = KeyBinding::new(def.key, def.ctrl, def.shift, def.alt);
+            if let Some(other) = find_conflict(&b, &id, &binding) {
+                msg = crate::i18n::fmt("与「{}」冲突，请换一个组合", &[&other]);
+            } else {
+                b.bindings.insert(id.clone(), binding);
+                set_bindings(ctx, b);
+                ctx.data_mut(|d| d.insert_temp(Id::unique("slipin_rebind_dirty"), true));
+                msg = crate::i18n::t("已更新").to_owned();
+            }
         }
     }
     if reset_peek || new_peek.is_some() {
@@ -783,6 +1104,7 @@ pub fn show_settings_window(ctx: &Context) -> (bool, Option<egui::Rect>) {
     state.open = open;
     state.capturing = new_capturing;
     state.message = msg;
+    state.peek_editing = peek_editing;
     set_rebind_state(ctx, state);
     (!open, win_rect)
 }
@@ -792,6 +1114,7 @@ pub fn toggle_settings_window(ctx: &Context) {
     let mut s = rebind_state(ctx);
     s.open = !s.open;
     s.capturing = None;
+    s.peek_editing = None;
     s.message.clear();
     set_rebind_state(ctx, s);
 }
@@ -834,7 +1157,7 @@ mod tests {
     #[test]
     fn alt_and_ctrl_are_distinct() {
         // Alt+C（换色）与 Ctrl+C（复制）必须分开；Alt+X（复选）与
-        // Ctrl+Shift+X（删除线）也必须分开。
+        // Ctrl+Shift+G（删除线）也必须分开。
         assert!(!mods_match(Modifiers::CTRL, Modifiers::ALT));
         assert!(!mods_match(Modifiers::ALT, Modifiers::CTRL));
         assert!(!mods_match(
@@ -965,6 +1288,17 @@ mod tests {
         assert_eq!(binding_label(&b2), "Ctrl+Alt+1");
         let b3 = KeyBinding::new("Slash", true, false, false);
         assert_eq!(binding_label(&b3), "Ctrl+/");
+    }
+
+    #[test]
+    fn settings_row_width_reserves_scroll_gutter_and_long_hints() {
+        // 最长键位 Ctrl+Shift+Delete 实测约 104px 时，右列须完整容纳且留 4px 余量。
+        let (hint_col_w, row_w, win_max_width) = settings_row_width(96.0, 104.0);
+        assert!(hint_col_w >= 108.0);
+        assert!(row_w >= 96.0 + 20.0 + 48.0 + 6.0 + hint_col_w + SETTINGS_HINT_PAD);
+        // 窗口在行宽之外单独给滚动条留出通道，文字与滑线不再重叠。
+        assert_eq!(win_max_width - row_w - 16.0, SCROLL_GUTTER);
+        assert!(SETTINGS_HINT_PAD >= 10.0 && SCROLL_GUTTER >= 14.0);
     }
 
     #[test]
@@ -1110,5 +1444,39 @@ mod tests {
         });
         full.textures_delta.clear();
         assert!(hit, "Ctrl+B 固定生效，不受旧改绑值影响");
+    }
+
+    #[test]
+    fn reserved_global_bindings_are_detected() {
+        let b = |key: &str, ctrl: bool, shift: bool, alt: bool| KeyBinding {
+            key: key.to_owned(),
+            ctrl,
+            shift,
+            alt,
+        };
+        assert!(is_reserved_global_binding(&b("N", true, false, true)));
+        assert!(is_reserved_global_binding(&b("S", true, true, false)));
+        for d in ["1", "2", "3", "4", "5"] {
+            assert!(is_reserved_global_binding(&b(d, true, false, true)));
+        }
+        assert!(!is_reserved_global_binding(&b("B", true, false, false)));
+        assert!(!is_reserved_global_binding(&b("N", true, true, true)));
+    }
+
+    #[test]
+    fn find_conflict_detects_duplicate_and_ignores_self() {
+        let bindings = KeyBindings::default();
+        let ctrl_s = KeyBinding::new("S", true, false, false);
+        assert_eq!(find_conflict(&bindings, "hide", &ctrl_s).as_deref(), Some("完成编辑"));
+        assert_eq!(find_conflict(&bindings, "finish_edit", &ctrl_s), None);
+    }
+
+    #[test]
+    fn find_conflict_covers_fixed_action_bindings() {
+        let bindings = KeyBindings::default();
+        let ctrl_b = KeyBinding::new("B", true, false, false);
+        assert_eq!(find_conflict(&bindings, "hide", &ctrl_b).as_deref(), Some("粗体"));
+        let ctrl_shift_f = KeyBinding::new("F", true, true, false);
+        assert_eq!(find_conflict(&bindings, "reminder", &ctrl_shift_f).as_deref(), Some("字体/字号"));
     }
 }

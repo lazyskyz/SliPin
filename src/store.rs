@@ -48,10 +48,33 @@ pub struct StyleDefaults {
     pub font_size: f32,
     #[serde(default = "default_language")]
     pub language: String,
+    /// 提醒到期提示音 id（none / chime / dingdong / soft），默认静音。
+    #[serde(default = "default_reminder_sound")]
+    pub reminder_sound: String,
+    /// 「稍后提醒」顺延分钟数（0～60）；0 表示关闭稍后提醒，默认 9 分钟。
+    #[serde(default = "default_snooze_minutes")]
+    pub snooze_minutes: u32,
+    /// 提醒清单临期筛选时长模式的窗口（60～1440，步长 60），默认 60 分钟（1 小时）。
+    #[serde(default = "default_soon_window_minutes")]
+    pub soon_window_minutes: u32,
+    /// 提醒清单临期筛选口径（duration / before_noon / before_evening / end_of_today），默认「今天剩余」。
+    #[serde(default = "default_soon_mode")]
+    pub soon_mode: String,
+    /// 自动每 24 小时检查 GitHub Releases 新版本（默认开启）。
+    #[serde(default = "default_auto_check_update")]
+    pub auto_check_update: bool,
+    /// 用户在更新提示中选择了「跳过此版本」的版本号；空串表示未跳过。
+    #[serde(default)]
+    pub skipped_version: String,
 }
 
 fn default_font_size() -> f32 { 18.0 }
 fn default_language() -> String { "zh-cn".to_owned() }
+fn default_reminder_sound() -> String { crate::sound::DEFAULT_SOUND.to_owned() }
+fn default_snooze_minutes() -> u32 { 9 }
+fn default_soon_window_minutes() -> u32 { crate::reminder::DEFAULT_SOON_WINDOW_MIN }
+fn default_soon_mode() -> String { crate::reminder::DEFAULT_SOON_MODE.code().to_owned() }
+fn default_auto_check_update() -> bool { true }
 
 impl Default for StyleDefaults {
     fn default() -> Self {
@@ -59,8 +82,29 @@ impl Default for StyleDefaults {
             font_family: String::new(),
             font_size: default_font_size(),
             language: default_language(),
+            reminder_sound: default_reminder_sound(),
+            snooze_minutes: default_snooze_minutes(),
+            soon_window_minutes: default_soon_window_minutes(),
+            soon_mode: default_soon_mode(),
+            auto_check_update: default_auto_check_update(),
+            skipped_version: String::new(),
         }
     }
+}
+
+/// 限制稍后提醒时长在 0～60 分钟（防手写坏配置）。
+pub fn sanitize_snooze_minutes(mins: u32) -> u32 {
+    mins.min(60)
+}
+
+/// 限制临期筛选窗口在 60～1440 分钟并按 60 分钟取整（防手写坏配置）。
+pub fn sanitize_soon_window_minutes(mins: u32) -> u32 {
+    crate::reminder::sanitize_soon_window_minutes(mins)
+}
+
+/// 将配置的临期筛选口径规范化为合法 code（非法回退到「今天剩余」）。
+pub fn sanitize_soon_mode(code: &str) -> String {
+    crate::reminder::SoonMode::from_code(code).code().to_owned()
 }
 
 // ---------------------------------------------------------------- 快捷键配置
@@ -118,11 +162,11 @@ pub const ACTION_DEFS: &[ActionDef] = &[
     ActionDef { id: "font_scale_up", group: "工具",     label: "字体放大",       key: "Equals", ctrl: true,  shift: false, alt: false },
     ActionDef { id: "font_scale_dn", group: "工具",     label: "字体缩小",       key: "Minus",  ctrl: true,  shift: false, alt: false },
     ActionDef { id: "font_scale_reset", group: "工具",  label: "恢复默认字号",   key: "0",      ctrl: true,  shift: false, alt: false },
-    ActionDef { id: "reminder",      group: "工具",     label: "到期提醒",       key: "R",      ctrl: true,  shift: true,  alt: false },
+    ActionDef { id: "reminder",      group: "工具",     label: "到期提醒",       key: "Y",      ctrl: true,  shift: true,  alt: false },
     // 编辑格式（仅编辑态生效）
     ActionDef { id: "bold",          group: "编辑格式", label: "粗体",           key: "B",      ctrl: true,  shift: false, alt: false },
     ActionDef { id: "italic",        group: "编辑格式", label: "斜体",           key: "I",      ctrl: true,  shift: false, alt: false },
-    ActionDef { id: "strike",        group: "编辑格式", label: "删除线",         key: "X",      ctrl: true,  shift: true,  alt: false },
+    ActionDef { id: "strike",        group: "编辑格式", label: "删除线",         key: "G",      ctrl: true,  shift: true,  alt: false },
     ActionDef { id: "heading1",      group: "编辑格式", label: "一级标题",       key: "1",      ctrl: true,  shift: false, alt: true  },
     ActionDef { id: "heading2",      group: "编辑格式", label: "二级标题",       key: "2",      ctrl: true,  shift: false, alt: true  },
     ActionDef { id: "heading0",      group: "编辑格式", label: "清除标题",       key: "0",      ctrl: true,  shift: false, alt: true  },
@@ -346,6 +390,62 @@ impl Store {
         self.dir.join("scenes.yaml")
     }
 
+    fn reminders_path(&self) -> PathBuf {
+        self.dir.join("reminders.yaml")
+    }
+
+    /// 损坏配置原件保留为 `<文件名>.corrupt-<本地时间戳>`，返回备份文件名。
+    /// 用改名而非复制：原路径随即不存在，后续保存不会覆盖原始损坏内容。
+    fn backup_corrupt(&self, path: &Path) -> Option<String> {
+        let name = path.file_name()?.to_string_lossy().to_string();
+        let stamp = crate::platform::win32::local_compact_stamp();
+        let mut backup = format!("{name}.corrupt-{stamp}");
+        let mut seq = 1;
+        while self.dir.join(&backup).exists() {
+            if seq > 99 {
+                return None;
+            }
+            backup = format!("{name}.corrupt-{stamp}-{seq}");
+            seq += 1;
+        }
+        std::fs::rename(path, self.dir.join(&backup)).ok()?;
+        Some(backup)
+    }
+
+    /// 读取 YAML 配置：解析失败时备份原件并把备份文件名写入 warnings；
+    /// 文件不存在视为正常首次运行。
+    fn read_config_recovered<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &Path,
+        warnings: &mut Vec<String>,
+    ) -> Option<T> {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(_) => return None,
+        };
+        match serde_yaml::from_str::<T>(&raw) {
+            Ok(v) => Some(v),
+            Err(_) => {
+                if let Some(backup) = self.backup_corrupt(path) {
+                    warnings.push(backup);
+                }
+                None
+            }
+        }
+    }
+
+    /// 启动时检查全部配置；发现解析失败即备份原件，返回备份文件名列表供界面提示。
+    /// 需在 `load_defaults()` / `load()` 之前调用。
+    pub fn recover_corrupt_configs(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let _ = self.read_config_recovered::<IndexFile>(&self.index_path(), &mut warnings);
+        let _ = self.read_config_recovered::<crate::scene::SceneConfig>(&self.scenes_path(), &mut warnings);
+        let _ = self.read_config_recovered::<KeyBindings>(&self.hotkeys_path(), &mut warnings);
+        let _ = self.read_config_recovered::<StyleDefaults>(&self.defaults_path(), &mut warnings);
+        let _ = self.read_config_recovered::<crate::reminder::ReminderState>(&self.reminders_path(), &mut warnings);
+        warnings
+    }
+
     /// 读取便签场景配置；文件缺失/损坏时回退到默认（无场景）。
     pub fn load_scenes(&self) -> crate::scene::SceneConfig {
         std::fs::read_to_string(self.scenes_path())
@@ -399,10 +499,21 @@ impl Store {
 
     /// 读取全局默认字体/字号；文件缺失或字段缺失时回退到内建默认。
     pub fn load_defaults(&self) -> StyleDefaults {
-        std::fs::read_to_string(self.defaults_path())
+        let mut d = std::fs::read_to_string(self.defaults_path())
             .ok()
             .and_then(|s| serde_yaml::from_str::<StyleDefaults>(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        d.snooze_minutes = sanitize_snooze_minutes(d.snooze_minutes);
+        d.soon_window_minutes = sanitize_soon_window_minutes(d.soon_window_minutes);
+        d.soon_mode = sanitize_soon_mode(&d.soon_mode);
+        d.skipped_version = d
+            .skipped_version
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .chars()
+            .take(32)
+            .collect();
+        d
     }
 
     /// 立即写盘全局默认字体/字号（与便签存档分离，原子替换避免半截文件）。
@@ -411,6 +522,25 @@ impl Store {
             let tmp = self.dir.join("settings.yaml.tmp");
             if std::fs::write(&tmp, yaml).is_ok() {
                 let _ = std::fs::rename(&tmp, self.defaults_path());
+            }
+        }
+    }
+
+    /// 读取提醒触发/稍后提醒状态；文件缺失或损坏时回退空状态。
+    /// 损坏检测由 `recover_corrupt_configs()` 在启动时统一备份并告警。
+    pub fn load_reminder_state(&self) -> crate::reminder::ReminderState {
+        std::fs::read_to_string(self.reminders_path())
+            .ok()
+            .and_then(|s| serde_yaml::from_str::<crate::reminder::ReminderState>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    /// 立即写盘提醒状态（原子替换，避免半截文件）。
+    pub fn save_reminder_state(&self, st: &crate::reminder::ReminderState) {
+        if let Ok(yaml) = serde_yaml::to_string(st) {
+            let tmp = self.dir.join("reminders.yaml.tmp");
+            if std::fs::write(&tmp, yaml).is_ok() {
+                let _ = std::fs::rename(&tmp, self.reminders_path());
             }
         }
     }
@@ -425,8 +555,10 @@ impl Store {
         self.notes_dir().join(format!("{id}_t{tab}.md"))
     }
 
-    /// 读取全部便签；首次运行生成一张欢迎便签。
+    /// 读取全部便签；首次运行生成一张空白便签。
     pub fn load(&self) -> Vec<Note> {
+        // 损坏配置先改名备份，避免下方首次启动保存时覆盖原始损坏内容。
+        let _ = self.recover_corrupt_configs();
         // 升级兼容：旧路径存在而新路径不存在时先整体迁移，再照常读取。
         self.migrate_legacy();
         let _ = std::fs::create_dir_all(self.notes_dir());
@@ -491,12 +623,9 @@ impl Store {
 
         if notes.is_empty() {
             // 首次启动（只有 exe、没有任何配置）：中心落在屏幕水平中点、垂直 0.618 处。
-            let [sx, sy, sw, sh] = crate::platform::win32::virtual_screen();
-            let scale = crate::platform::win32::native_pixels_per_point();
-            let screen = [sx / scale, sy / scale, sw / scale, sh / scale];
+            let screen = crate::platform::win32::virtual_screen_logical();
             let pos = note::first_note_pos(screen, [413.0, 333.0]);
-            let mut first = Note::new(new_id(), NoteColor::Gold, pos);
-            first.title = "欢迎".to_owned();
+            let first = Note::new(new_id(), NoteColor::Gold, pos);
             notes.push(first);
             self.save(&notes);
         }
@@ -505,26 +634,30 @@ impl Store {
     }
 
     /// 立即写盘：元数据 + 每张便签唯一一份 .md（有序列表重编号后落盘）。
-    pub fn save(&self, notes: &[Note]) {
-        let _ = std::fs::create_dir_all(self.notes_dir());
+    /// 返回所有文件是否写入成功；失败时调用方应保留 dirty 以便重试。
+    pub fn save(&self, notes: &[Note]) -> bool {
+        let mut ok = std::fs::create_dir_all(self.notes_dir()).is_ok();
 
         for n in notes {
             let styled = crate::ui::rich_edit::normalize_styled_list_markers(n.text());
             let normalized = normalize_ordered_lists(&styled);
-            let _ = std::fs::write(self.md_path(&n.id), normalized);
+            ok &= std::fs::write(self.md_path(&n.id), normalized).is_ok();
         }
 
         let index = IndexFile {
             version: 2,
             notes: notes.to_vec(),
         };
-        if let Ok(yaml) = serde_yaml::to_string(&index) {
-            // 先写临时文件再原子替换，避免中途断电损坏 slipin.yaml。
-            let tmp = self.dir.join("slipin.yaml.tmp");
-            if std::fs::write(&tmp, yaml).is_ok() {
-                let _ = std::fs::rename(&tmp, self.index_path());
+        match serde_yaml::to_string(&index) {
+            Ok(yaml) => {
+                // 先写临时文件再原子替换，避免中途断电损坏 slipin.yaml。
+                let tmp = self.dir.join("slipin.yaml.tmp");
+                ok &= std::fs::write(&tmp, yaml).is_ok();
+                ok &= std::fs::rename(&tmp, self.index_path()).is_ok();
             }
+            Err(_) => ok = false,
         }
+        ok
     }
 
     // ---------------------------------------------------------------- 回收站
@@ -719,18 +852,29 @@ mod tests {
 
     #[test]
     fn first_run_note_has_empty_body() {
-        let dir = std::env::temp_dir().join(format!("ds_first_run_{}", new_id()));
+        let dir = std::env::temp_dir().join(format!("slipin_first_run_{}", new_id()));
         let store = Store { dir: dir.clone() };
         let notes = store.load();
         assert_eq!(notes.len(), 1);
         assert!(notes[0].text.is_empty(), "首次打开的便签正文应为空");
+        assert_eq!(notes[0].title, crate::i18n::t("无标题"), "首次打开的便签标题应为默认标题");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_reports_failure_when_data_dir_is_not_writable() {
+        let blocker = std::env::temp_dir().join(format!("slipin_blocker_{}", new_id()));
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let store = Store { dir: blocker.clone() };
+        let notes = vec![Note::new("n1".to_owned(), NoteColor::Yellow, [12.0, 34.0])];
+        assert!(!store.save(&notes));
+        let _ = std::fs::remove_file(blocker);
     }
 
     #[test]
     fn yaml_index_roundtrip_skips_runtime_fields() {
         let mut note = Note::new("n1".to_owned(), NoteColor::Yellow, [12.0, 34.0]);
-        note.title = "欢迎".to_owned();
+        note.title = "无标题".to_owned();
         note.text = "正文不进 yaml".to_owned();
         let index = IndexFile { version: 2, notes: vec![note] };
         let yaml = serde_yaml::to_string(&index).expect("serialize yaml");
@@ -745,7 +889,7 @@ mod tests {
         let back: IndexFile = serde_yaml::from_str(&yaml).expect("parse yaml");
         assert_eq!(back.notes.len(), 1);
         assert_eq!(back.notes[0].id, "n1");
-        assert_eq!(back.notes[0].title, "欢迎");
+        assert_eq!(back.notes[0].title, "无标题");
         assert!(back.notes[0].text.is_empty());
     }
 
@@ -803,38 +947,53 @@ mod tests {
     /// 否则新建便签不会沿用上一次的配置。
     #[test]
     fn style_defaults_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("ds_defaults_{}", new_id()));
+        let dir = std::env::temp_dir().join(format!("slipin_defaults_{}", new_id()));
         let _ = std::fs::create_dir_all(&dir);
         let store = Store { dir: dir.clone() };
 
         let initial = store.load_defaults();
         assert_eq!(initial.font_size, 18.0, "首次默认字号应为 18");
         assert!(initial.font_family.is_empty(), "首次默认字体应为空");
+        assert_eq!(initial.reminder_sound, "none", "首次默认提醒音应为静音");
+        assert!(initial.auto_check_update, "首次默认应开启自动检查更新");
+        assert!(initial.skipped_version.is_empty(), "首次默认无跳过版本");
 
         let changed = StyleDefaults {
             font_family: "msyh".to_owned(),
             font_size: 20.0,
             language: "en".to_owned(),
+            reminder_sound: "dingdong".to_owned(),
+            snooze_minutes: 15,
+            soon_window_minutes: 120,
+            soon_mode: "before_evening".to_owned(),
+            auto_check_update: false,
+            skipped_version: "v1.2.0".to_owned(),
         };
         store.save_defaults(&changed);
         let loaded = store.load_defaults();
         assert_eq!(loaded.font_family, "msyh", "字体默认值未写盘");
         assert_eq!(loaded.font_size, 20.0, "字号默认值未写盘");
         assert_eq!(loaded.language, "en", "语言设置未写盘");
+        assert_eq!(loaded.reminder_sound, "dingdong", "提醒音设置未写盘");
+        assert_eq!(loaded.snooze_minutes, 15, "稍后提醒时长未写盘");
+        assert_eq!(loaded.soon_window_minutes, 120, "临期窗口未写盘");
+        assert_eq!(loaded.soon_mode, "before_evening", "临期口径未写盘");
+        assert!(!loaded.auto_check_update, "自动检查开关未写盘");
+        assert_eq!(loaded.skipped_version, "1.2.0", "跳过版本未写盘或清洗异常");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn scenes_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("ds_scenes_{}", new_id()));
+        let dir = std::env::temp_dir().join(format!("slipin_scenes_{}", new_id()));
         let _ = std::fs::create_dir_all(&dir);
         let store = Store { dir: dir.clone() };
 
         assert!(store.load_scenes().groups.is_empty(), "首次应无场景");
 
         let mut cfg = crate::scene::SceneConfig::default();
-        cfg.ensure_groups(4);
+        cfg.ensure_groups(crate::scene::MAX_SCENE_GROUPS);
         cfg.groups[0].name = "写作".to_owned();
         cfg.groups[0].items.push(crate::scene::SceneItem {
             id: "n1".to_owned(),
@@ -846,7 +1005,7 @@ mod tests {
         });
         store.save_scenes(&cfg);
         let loaded = store.load_scenes();
-        assert_eq!(loaded.groups.len(), 4);
+        assert_eq!(loaded.groups.len(), crate::scene::MAX_SCENE_GROUPS);
         assert_eq!(loaded.groups[0].name, "写作");
         assert_eq!(loaded.groups[0].items[0].id, "n1");
         assert_eq!(loaded.groups[0].items[0].pos, [10.0, 20.0]);
@@ -861,7 +1020,7 @@ mod tests {
 
     #[test]
     fn keybindings_default_and_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("ds_keys_{}", new_id()));
+        let dir = std::env::temp_dir().join(format!("slipin_keys_{}", new_id()));
         let _ = std::fs::create_dir_all(&dir);
         let store = Store { dir: dir.clone() };
 
@@ -882,7 +1041,7 @@ mod tests {
 
     #[test]
     fn keybindings_fill_missing_and_drop_unknown() {
-        let dir = std::env::temp_dir().join(format!("ds_keys_merge_{}", new_id()));
+        let dir = std::env::temp_dir().join(format!("slipin_keys_merge_{}", new_id()));
         let _ = std::fs::create_dir_all(&dir);
         let store = Store { dir: dir.clone() };
 
@@ -901,7 +1060,7 @@ mod tests {
 
     #[test]
     fn peek_config_roundtrip_and_sanitize() {
-        let dir = std::env::temp_dir().join(format!("ds_peek_{}", new_id()));
+        let dir = std::env::temp_dir().join(format!("slipin_peek_{}", new_id()));
         let _ = std::fs::create_dir_all(&dir);
         let store = Store { dir: dir.clone() };
 
@@ -926,7 +1085,7 @@ mod tests {
     /// 升级兼容：旧 index.yaml / notes/ 必须自动迁移到新路径，正文不能丢。
     #[test]
     fn legacy_layout_migrates_to_new_names() {
-        let dir = std::env::temp_dir().join(format!("ds_migrate_{}", new_id()));
+        let dir = std::env::temp_dir().join(format!("slipin_migrate_{}", new_id()));
         let _ = std::fs::create_dir_all(&dir);
         let store = Store { dir: dir.clone() };
 
@@ -963,7 +1122,7 @@ mod tests {
     /// 否则用户升级后便签会"消失"（旧文件还在但程序读新路径）。
     #[test]
     fn uppercase_paths_migrate_to_lowercase() {
-        let dir = std::env::temp_dir().join(format!("ds_case_{}", new_id()));
+        let dir = std::env::temp_dir().join(format!("slipin_case_{}", new_id()));
         let _ = std::fs::create_dir_all(&dir);
         let store = Store { dir: dir.clone() };
 
@@ -1006,7 +1165,7 @@ mod tests {
     /// 更名前的 desktopsticky.yaml 必须自动迁到 slipin.yaml，且正文不丢。
     #[test]
     fn branded_index_migrates_to_slipin() {
-        let dir = std::env::temp_dir().join(format!("ds_brand_{}", new_id()));
+        let dir = std::env::temp_dir().join(format!("slipin_brand_{}", new_id()));
         let _ = std::fs::create_dir_all(&dir);
         let store = Store { dir: dir.clone() };
 
@@ -1039,7 +1198,7 @@ mod tests {
     /// SliPin 早期的 stickys/ 必须自动迁到 slips/，且已有 slips/ 时不得覆盖。
     #[test]
     fn stickys_dir_migrates_to_slips() {
-        let dir = std::env::temp_dir().join(format!("ds_slips_{}", new_id()));
+        let dir = std::env::temp_dir().join(format!("slipin_slips_{}", new_id()));
         let _ = std::fs::create_dir_all(&dir);
         let store = Store { dir: dir.clone() };
 
@@ -1072,7 +1231,7 @@ mod tests {
     /// 旧版页面级 reminder 必须一次性迁移为正文末尾的行内 `@时间`，且再次加载不重复。
     #[test]
     fn legacy_page_reminder_migrates_to_inline_marker() {
-        let dir = std::env::temp_dir().join(format!("ds_rem_{}", new_id()));
+        let dir = std::env::temp_dir().join(format!("slipin_rem_{}", new_id()));
         let _ = std::fs::create_dir_all(&dir);
         let store = Store { dir: dir.clone() };
 
@@ -1100,7 +1259,7 @@ mod tests {
     /// 旧版多页存档必须合并成一份正文，旧 .md 文件清理，不丢内容。
     #[test]
     fn legacy_multi_page_migrates_into_single_body() {
-        let dir = std::env::temp_dir().join(format!("ds_pages_{}", new_id()));
+        let dir = std::env::temp_dir().join(format!("slipin_pages_{}", new_id()));
         let _ = std::fs::create_dir_all(&dir);
         let store = Store { dir: dir.clone() };
         let mut n = Note::new("n1".to_owned(), crate::note::NoteColor::Gold, [10.0, 10.0]);
@@ -1132,7 +1291,7 @@ mod tests {
     /// 回收站：移入 / 还原 / 彻底删除 / 7 天过期清理，元数据与正文都不丢。
     #[test]
     fn trash_roundtrip_restore_and_expiry() {
-        let dir = std::env::temp_dir().join(format!("ds_trash_{}", new_id()));
+        let dir = std::env::temp_dir().join(format!("slipin_trash_{}", new_id()));
         let _ = std::fs::create_dir_all(&dir);
         let store = Store { dir: dir.clone() };
 
@@ -1182,6 +1341,96 @@ mod tests {
         assert_eq!(store.purge_expired_trash(), 1, "超过 7 天应自动彻底删除");
         assert!(store.load_trash().is_empty());
         assert!(!store.trash_md_path(&n.id).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_configs_are_backed_up_before_rebuild() {
+        let dir = std::env::temp_dir().join(format!("slipin_corrupt_{}", new_id()));
+        let store = Store { dir: dir.clone() };
+        std::fs::create_dir_all(&dir).unwrap();
+        let broken = "::: broken: [yaml\n";
+        let configs = ["slipin.yaml", "scenes.yaml", "hotkeys.yaml", "settings.yaml", "reminders.yaml"];
+        for name in configs {
+            std::fs::write(dir.join(name), broken).unwrap();
+        }
+
+        let warnings = store.recover_corrupt_configs();
+        assert_eq!(warnings.len(), configs.len(), "全部损坏配置都应生成备份");
+        for name in configs {
+            assert!(!dir.join(name).exists(), "损坏文件应改名而非留在原路径");
+        }
+        for name in warnings {
+            let content = std::fs::read_to_string(dir.join(&name)).unwrap();
+            assert_eq!(content, broken, "备份必须完整保留原始内容");
+            assert!(name.contains(".corrupt-"), "备份名应带时间戳标识");
+        }
+
+        // 首次启动重建后，便签与默认配置可用，且不再重复备份。
+        let notes = store.load();
+        assert_eq!(notes.len(), 1);
+        assert!(store.recover_corrupt_configs().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reminder_state_roundtrip_and_snooze_default() {
+        let dir = std::env::temp_dir().join(format!("slipin_remstate_{}", new_id()));
+        let store = Store { dir: dir.clone() };
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 首次运行：空状态、snooze 默认 9 分钟、临期窗口默认 60 分钟。
+        assert_eq!(store.load_reminder_state(), crate::reminder::ReminderState::default());
+        assert_eq!(store.load_defaults().snooze_minutes, 9);
+        assert_eq!(store.load_defaults().soon_window_minutes, 60);
+        assert_eq!(store.load_defaults().soon_mode, "end_of_today");
+        assert_eq!(super::sanitize_snooze_minutes(120), 60);
+        assert_eq!(super::sanitize_soon_window_minutes(1000), 1020);
+        assert_eq!(super::sanitize_soon_window_minutes(10000), 1440);
+        assert_eq!(super::sanitize_soon_mode("garbage"), "end_of_today");
+
+        let mut st = crate::reminder::ReminderState {
+            last_seen: 1_700_000_000,
+            fired: vec![crate::reminder::FiredKey { note_id: "n1".into(), due: 1_700_000_100, line: 2 }],
+            snoozed: vec![crate::reminder::SnoozeKey {
+                note_id: "n2".into(), due: 1_700_000_200, line: 0, until: 1_700_000_740,
+            }],
+            pending: vec![crate::reminder::PopupItem {
+                note_id: "n3".into(), note_title: "工作".into(), line: 1,
+                text: "交报表".into(), due: 1_700_000_300, recurrence: None, hidden: true,
+            }],
+        };
+        store.save_reminder_state(&st);
+        let loaded = store.load_reminder_state();
+        assert_eq!(loaded.last_seen, st.last_seen);
+        assert_eq!(loaded.fired, st.fired);
+        assert_eq!(loaded.snoozed, st.snoozed);
+        assert_eq!(loaded.pending, st.pending);
+
+        // 旧 settings.yaml 无 snooze_minutes 字段时应回退 9。
+        std::fs::write(dir.join("settings.yaml"), "font_size: 20.0\n").unwrap();
+        assert_eq!(store.load_defaults().snooze_minutes, 9);
+        let mut defaults = store.load_defaults();
+        defaults.snooze_minutes = 0;
+        store.save_defaults(&defaults);
+        assert_eq!(store.load_defaults().snooze_minutes, 0);
+
+        // GC：不存在的便签与失效行/过期记录应被清理，仍存在的行记录保留。
+        st.fired.push(crate::reminder::FiredKey { note_id: "gone".into(), due: 1_700_000_000, line: 0 });
+        let mut n1 = crate::note::Note::new("n1".into(), crate::note::NoteColor::Yellow, [0.0, 0.0]);
+        let due = 1_700_000_100;
+        let marker = crate::reminder::format_due_marker(due, 1_700_000_000);
+        *n1.text_mut() = format!("第一行\n第二行\n交报表 {marker}");
+        assert_eq!(
+            crate::reminder::parse_inline_reminders(n1.text(), 1_700_000_000)[0].due,
+            due,
+        );
+        crate::reminder::gc_state(&mut st, &[n1], 1_700_000_000);
+        assert_eq!(st.fired.len(), 1);
+        assert_eq!(st.fired[0].note_id, "n1");
+        assert!(st.snoozed.is_empty());
+        assert!(st.pending.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

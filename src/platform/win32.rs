@@ -11,9 +11,13 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE, HWND, LPARAM, RECT,
-    WAIT_OBJECT_0,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE, HWND, LPARAM, POINT,
+    RECT, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
@@ -32,11 +36,13 @@ use windows_sys::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME, ImmReleaseContext, CPS_CANCEL,
     GCS_COMPSTR, NI_COMPOSITIONSTR,
 };
-use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_V};
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetDoubleClickTime, VK_CONTROL, VK_LBUTTON, VK_V,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetClientRect, GetCursorPos, GetForegroundWindow,
-    GetShellWindow,
+    EnumWindows, FindWindowExW, FindWindowW, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetShellWindow,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, IsIconic,
     IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST,
@@ -249,9 +255,30 @@ pub fn open_url(url: &str) -> bool {
 // ---------------------------------------------------------------- 屏幕与坐标
 
 /// 所有显示器合起来的虚拟屏幕矩形 `[x, y, w, h]`（物理像素，支持负坐标副屏）。
-/// 系统原生像素/逻辑点比例（用于把物理屏幕像素换算为 egui 逻辑点）。
+/// 系统原生像素/逻辑点比例（主屏 DPI；仅作回退值）。
 pub fn native_pixels_per_point() -> f32 {
     unsafe { (GetDpiForSystem() as f32 / 96.0).max(1.0) }
+}
+
+/// 物理屏幕点 `(px, py)` 所在显示器的有效缩放（96 DPI = 1.0）。
+/// 混合 DPI 多屏下必须按点查询，GetDpiForSystem 只反映主屏。
+pub fn dpi_scale_at(px: f32, py: f32) -> f32 {
+    unsafe {
+        let pt = POINT {
+            x: px.round() as i32,
+            y: py.round() as i32,
+        };
+        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut dx = 0u32;
+        let mut dy = 0u32;
+        if !monitor.is_null()
+            && GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0
+            && dx > 0
+        {
+            return (dx as f32 / 96.0).max(1.0);
+        }
+    }
+    native_pixels_per_point()
 }
 
 pub fn virtual_screen() -> [f32; 4] {
@@ -265,6 +292,49 @@ pub fn virtual_screen() -> [f32; 4] {
     }
 }
 
+/// 虚拟屏幕矩形 `[x, y, w, h]`（egui 逻辑点，以虚拟屏原点所在显示器 DPI 为基准）。
+/// 用于便签/视口定位与贴靠；与 GetWindowRect 比对时仍须用物理像素版 `virtual_screen()`。
+pub fn virtual_screen_logical() -> [f32; 4] {
+    let [x, y, w, h] = virtual_screen();
+    let scale = dpi_scale_at(x, y);
+    [x / scale, y / scale, w / scale, h / scale]
+}
+
+/// 指定物理点所在显示器的工作区 `[x, y, w, h]`（物理像素，已排除任务栏）及该显示器 DPI 缩放。
+/// 弹窗/菜单必须按工作区而非整个虚拟屏夹取，否则底部会被任务栏和屏幕边缘裁掉。
+pub fn work_area_at(px: f32, py: f32) -> ([f32; 4], f32) {
+    unsafe {
+        let pt = POINT {
+            x: px.round() as i32,
+            y: py.round() as i32,
+        };
+        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let mut dx = 0u32;
+        let mut dy = 0u32;
+        if !monitor.is_null()
+            && GetMonitorInfoW(monitor, &mut info) != 0
+            && GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0
+            && dx > 0
+        {
+            let scale = (dx as f32 / 96.0).max(1.0);
+            let r = info.rcWork;
+            return (
+                [
+                    r.left as f32,
+                    r.top as f32,
+                    (r.right - r.left).max(1) as f32,
+                    (r.bottom - r.top).max(1) as f32,
+                ],
+                scale,
+            );
+        }
+    }
+    let [x, y, w, h] = virtual_screen();
+    ([x, y, w, h], dpi_scale_at(px, py))
+}
+
 /// 左键「刚按下」沿：本帧按下且上帧未按下。编辑态靠它判断"窗外单击退出"，
 /// 按住不放不会重复触发。immediate viewport 收不到发生在别的窗口的点击，
 /// 只能从这里全局轮询。
@@ -275,6 +345,21 @@ pub fn left_click_edge() -> bool {
         prev.set(down);
         edge
     })
+}
+
+/// 系统双击的时间阈值（毫秒，通常 500ms）。用于便签外双击确认重命名。
+pub fn double_click_time_ms() -> u64 {
+    (unsafe { GetDoubleClickTime() } as u64).clamp(150, 2000)
+}
+
+/// 系统双击位移容差（物理像素，来自 `SM_CXDOUBLECLK / SM_CYDOUBLECLK`）。
+pub fn double_click_dist() -> [f32; 2] {
+    const SM_CXDOUBLECLK: i32 = 36;
+    const SM_CYDOUBLECLK: i32 = 37;
+    [
+        unsafe { GetSystemMetrics(SM_CXDOUBLECLK) }.max(1) as f32,
+        unsafe { GetSystemMetrics(SM_CYDOUBLECLK) }.max(1) as f32,
+    ]
 }
 
 /// Ctrl+V 中 V 键的「刚按下」沿（硬件轮询）。
@@ -320,6 +405,11 @@ pub fn primary_button_down() -> bool {
 
 /// 光标是否落在指定窗口矩形内（窗口无效/不可见时返回 false）。
 pub fn cursor_in_window(hwnd: isize) -> bool {
+    cursor_in_window_at(hwnd, cursor_pos())
+}
+
+/// 指定物理坐标是否落在窗口矩形内（供窗口外双击事件按发生位置判定）。
+pub fn cursor_in_window_at(hwnd: isize, pos: [f32; 2]) -> bool {
     if hwnd == 0 {
         return false;
     }
@@ -328,8 +418,10 @@ pub fn cursor_in_window(hwnd: isize) -> bool {
         if GetWindowRect(as_hwnd(hwnd), &mut r) == 0 || IsWindowVisible(as_hwnd(hwnd)) == 0 {
             return false;
         }
-        let [x, y] = cursor_pos();
-        x >= r.left as f32 && x <= r.right as f32 && y >= r.top as f32 && y <= r.bottom as f32
+        pos[0] >= r.left as f32
+            && pos[0] <= r.right as f32
+            && pos[1] >= r.top as f32
+            && pos[1] <= r.bottom as f32
     }
 }
 
@@ -344,7 +436,7 @@ unsafe extern "system" fn enum_popup_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
         let title = String::from_utf16_lossy(&buf[..n as usize]);
         // 弹出菜单视口无标题栏，标题仅用于此处识别；中英两态都匹配，避免切语言后
         // 「点菜单外不消失」失效。
-        if matches!(title.as_str(), "菜单" | "设置菜单" | "语言" | "Menu" | "Settings Menu" | "Language") {
+        if matches!(title.as_str(), "菜单" | "设置菜单" | "语言" | "Menu" | "Settings Menu" | "Language" | "SliPin::Submenu") {
             let mut r: RECT = std::mem::zeroed();
             if GetWindowRect(hwnd, &mut r) != 0 {
                 state.0 = true; // 菜单窗口已映射
@@ -374,7 +466,7 @@ pub fn popup_state() -> (bool, bool) {
     (state.0, state.1)
 }
 
-/// 当前鼠标的屏幕坐标（虚拟屏逻辑像素）。右键菜单用它定位独立视口。
+/// 当前鼠标的屏幕坐标（物理像素，与 GetWindowRect 同坐标系）。
 pub fn cursor_pos() -> [f32; 2] {
     unsafe {
         let mut p: windows_sys::Win32::Foundation::POINT = std::mem::zeroed();
@@ -384,6 +476,13 @@ pub fn cursor_pos() -> [f32; 2] {
         }
         [p.x as f32, p.y as f32]
     }
+}
+
+/// 当前鼠标的屏幕坐标（egui 逻辑点）。右键菜单等独立视口用它定位。
+pub fn cursor_pos_logical() -> [f32; 2] {
+    let [x, y] = cursor_pos();
+    let scale = dpi_scale_at(x, y);
+    [x / scale, y / scale]
 }
 
 /// 取消指定窗口上正在进行的输入法组合（拼音预编辑串）。
@@ -438,7 +537,7 @@ pub fn clipboard_text() -> Option<String> {
 /// 整张便签跑到屏幕上方，用户以为「窗口出现不了」。这里用于三层防护：
 /// 启动清洗、每帧回写过滤、运行期守护拉回。
 pub fn sane_pos(pos: [f32; 2], size: [f32; 2]) -> bool {
-    let [x, y, w, h] = virtual_screen();
+    let [x, y, w, h] = virtual_screen_logical();
     pos[0] >= x - 60.0
         && pos[0] <= x + w - 60.0
         && pos[1] >= y - 60.0
@@ -449,9 +548,23 @@ pub fn sane_pos(pos: [f32; 2], size: [f32; 2]) -> bool {
 
 /// 位置已损坏时给一个可见的默认坐标（相对虚拟屏左上角，按序号错开避免重叠）。
 pub fn safe_pos(index: usize) -> [f32; 2] {
-    let [x, y, _, _] = virtual_screen();
+    let [x, y, _, _] = virtual_screen_logical();
     let off = (index as f32 % 6.0) * 26.0;
     [x + 120.0 + off, y + 120.0 + off]
+}
+
+/// 原生窗口左上角的物理像素坐标（与 `GetWindowRect` 同坐标系）。
+pub fn window_origin_physical(hwnd: isize) -> Option<[f32; 2]> {
+    if hwnd == 0 {
+        return None;
+    }
+    unsafe {
+        let mut r: RECT = std::mem::zeroed();
+        if GetWindowRect(as_hwnd(hwnd), &mut r) == 0 {
+            return None;
+        }
+        Some([r.left as f32, r.top as f32])
+    }
 }
 
 /// 窗口当前矩形是否完全落在虚拟屏幕之外（用户完全看不到）。
@@ -827,9 +940,10 @@ pub fn autostart_enabled() -> bool {
     r == ERROR_SUCCESS
 }
 
-/// 注册全局热键 Ctrl+Alt+N：按下去プ一个命名事件置位，应用 poll 后新建便签。
-/// 返回一个事件句柄（isize），供 `poll_hotkey_new` 使用。
-pub fn install_hotkey_new() -> isize {
+/// 注册全局热键 Ctrl+Alt+N（新建便签）与 Ctrl+Shift+S（显示全部便签）。
+/// 两者共用同一个隐藏消息窗口与消息泵，分别置位命名事件，供 `poll_hotkey_new` 使用。
+/// 返回 (新建事件, 显示全部事件)。
+pub fn install_hotkeys() -> (isize, isize) {
     extern "system" {
         fn RegisterHotKey(hwnd: isize, id: i32, fs_modifiers: u32, vk: u32) -> i32;
         fn CreateWindowExW(
@@ -854,17 +968,26 @@ pub fn install_hotkey_new() -> isize {
     }
     const MOD_ALT: u32 = 0x0001;
     const MOD_CONTROL: u32 = 0x0002;
+    const MOD_SHIFT: u32 = 0x0004;
     const WM_HOTKEY: u32 = 0x0312;
 
-    let event_name = wide("Local\\SliPin_NewNote_Event");
-    let event = unsafe { CreateEventW(ptr::null(), 1, 0, event_name.as_ptr()) } as isize;
-    if event == 0 { return 0; }
+    let new_event = unsafe {
+        CreateEventW(ptr::null(), 1, 0, wide("Local\\SliPin_NewNote_Event").as_ptr())
+    } as isize;
+    let show_event = unsafe {
+        CreateEventW(ptr::null(), 1, 0, wide("Local\\SliPin_ShowAll_Event").as_ptr())
+    } as isize;
+    if new_event == 0 || show_event == 0 { return (0, 0); }
 
     std::thread::spawn(move || {
         unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: isize, lparam: isize) -> isize {
             if msg == WM_HOTKEY {
-                // 置位全局事件
-                let name = wide("Local\\SliPin_NewNote_Event");
+                // 按热键 id 分发到对应命名事件
+                let name = match wparam {
+                    1 => wide("Local\\SliPin_NewNote_Event"),
+                    2 => wide("Local\\SliPin_ShowAll_Event"),
+                    _ => return 0,
+                };
                 let ev = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
                 if !ev.is_null() {
                     SetEvent(ev);
@@ -886,6 +1009,7 @@ pub fn install_hotkey_new() -> isize {
             let hwnd = CreateWindowExW(0, cls.as_ptr(), ptr::null(), 0, 0, 0, 0, 0, 0, 0, 0, ptr::null());
             if hwnd != 0 {
                 RegisterHotKey(hwnd, 1, MOD_ALT | MOD_CONTROL, 'N' as u32);
+                RegisterHotKey(hwnd, 2, MOD_CONTROL | MOD_SHIFT, 'S' as u32);
                 let mut msg = Msg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, pt_x: 0, pt_y: 0 };
                 while GetMessageW(&mut msg, 0, 0, 0) > 0 {
                     TranslateMessage(&msg);
@@ -894,7 +1018,7 @@ pub fn install_hotkey_new() -> isize {
             }
         }
     });
-    event
+    (new_event, show_event)
 }
 
 /// 检查全局热键/手势事件是否被置位（并复位事件）。
@@ -909,12 +1033,12 @@ pub fn poll_hotkey_new(event: isize) -> bool {
     }
 }
 
-/// 注册全局热键 Ctrl+Alt+1 / 2 / 3 / 4（打开对应便签场景）。
+/// 注册全局热键 Ctrl+Alt+1..5（打开对应便签场景）。
 /// 与新建热键同一套机制：独立隐藏窗口线程 + 命名事件，主线程用 poll 轮询。
-/// 返回 4 个事件句柄，下标 0..3 对应场景 1..4。
-pub fn install_scene_hotkeys() -> [isize; 4] {
-    let mut events = [0isize; 4];
-    for i in 0..4 {
+/// 返回 MAX_SCENE_GROUPS 个事件句柄，下标 0..5 对应场景 1..5。
+pub fn install_scene_hotkeys() -> [isize; crate::scene::MAX_SCENE_GROUPS] {
+    let mut events = [0isize; crate::scene::MAX_SCENE_GROUPS];
+    for i in 0..crate::scene::MAX_SCENE_GROUPS {
         let name = wide(&format!("Local\\SliPin_Scene_{}_Event", i + 1));
         let ev = unsafe { CreateEventW(ptr::null(), 1, 0, name.as_ptr()) } as isize;
         if ev != 0 {
@@ -951,9 +1075,9 @@ pub fn install_scene_hotkeys() -> [isize; 4] {
 
         unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: isize, lparam: isize) -> isize {
             if msg == WM_HOTKEY {
-                // wparam 低 16 位 = RegisterHotKey 时传的 id（1..4 = 场景 1..4）。
+                // wparam 低 16 位 = RegisterHotKey 时传的 id（1..=5 = 场景 1..5）。
                 let id = (wparam & 0xFFFF) as usize;
-                if (1..=4).contains(&id) {
+                if (1..=crate::scene::MAX_SCENE_GROUPS).contains(&id) {
                     let name = wide(&format!("Local\\SliPin_Scene_{}_Event", id));
                     let ev = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
                     if !ev.is_null() {
@@ -976,8 +1100,8 @@ pub fn install_scene_hotkeys() -> [isize; 4] {
             RegisterClassW(&wc);
             let hwnd = CreateWindowExW(0, cls.as_ptr(), ptr::null(), 0, 0, 0, 0, 0, 0, 0, 0, ptr::null());
             if hwnd != 0 {
-                // Ctrl+Alt+1..4：虚拟键码 '1'..'4'（0x31..0x34），id 1..4。
-                for i in 0..4 {
+                // Ctrl+Alt+1..5：虚拟键码 '1'..'5'（0x31..0x35），id 1..5。
+                for i in 0..crate::scene::MAX_SCENE_GROUPS {
                     RegisterHotKey(hwnd, (i + 1) as i32, MOD_ALT | MOD_CONTROL, 0x31 + i as u32);
                 }
                 let mut msg = Msg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, pt_x: 0, pt_y: 0 };
@@ -992,17 +1116,24 @@ pub fn install_scene_hotkeys() -> [isize; 4] {
 }
 
 /// 弹出提醒对话框（在独立线程里，避免阻塞 UI）。
-pub fn show_tray_notification(title: &str, body: &str) {
-    let t = title.to_owned();
-    let b = body.to_owned();
+/// 播放内存中的 16-bit PCM WAV。
+/// 用独立线程同步播放：异步 `SND_MEMORY` 要求调用方在播放结束前保持缓冲存活，
+/// 同步播放则可让线程结束时自然释放 Vec，既不阻塞 UI 也不泄漏内存。
+pub fn play_wav_memory(bytes: Vec<u8>) {
     std::thread::spawn(move || {
+        #[link(name = "winmm")]
         extern "system" {
-            fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, typ: u32) -> i32;
+            fn PlaySoundW(psz_sound: *const u16, hmod: isize, fdw_sound: u32) -> i32;
         }
-        let wtext = wide(&b);
-        let wtit = wide(&t);
+        const SND_SYNC: u32 = 0x0000;
+        const SND_NODEFAULT: u32 = 0x0002;
+        const SND_MEMORY: u32 = 0x0004;
         unsafe {
-            MessageBoxW(0, wtext.as_ptr(), wtit.as_ptr(), 0x40); // MB_ICONINFORMATION
+            PlaySoundW(
+                bytes.as_ptr() as *const u16,
+                0,
+                SND_MEMORY | SND_SYNC | SND_NODEFAULT,
+            );
         }
     });
 }
@@ -1045,6 +1176,30 @@ pub fn local_now_parts() -> (i32, u32, u32, u32, u32) {
     (
         st.w_year as i32, st.w_month as u32, st.w_day as u32,
         st.w_hour as u32, st.w_minute as u32,
+    )
+}
+
+/// Unix 秒 → 本地公历日期（年、月、日）。
+pub fn local_date_from_unix(unix_sec: u64) -> (i32, u32, u32) {
+    let local = unix_sec as i64 + local_utc_offset_secs();
+    civil_from_days(local.div_euclid(86400))
+}
+
+/// 本地时间的紧凑时间戳 `YYYYMMDD-HHMMSS`，用于损坏配置备份文件名。
+pub fn local_compact_stamp() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let local = now as i64 + local_utc_offset_secs();
+    let days = local.div_euclid(86400);
+    let secs = local.rem_euclid(86400);
+    let (y, mo, d) = civil_from_days(days);
+    format!(
+        "{y:04}{mo:02}{d:02}-{:02}{:02}{:02}",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
     )
 }
 
@@ -1133,6 +1288,39 @@ pub fn format_local_datetime(unix_sec: u64) -> String {
 
 static PEEK_RAISE_EVENT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static PEEK_ESCAPE_EVENT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// 左键双击事件（只旁听、不拦截），供所有便签窗口外的原地重命名确认使用。
+static OUTSIDE_DBL_EVENT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static OUTSIDE_DBL_X: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static OUTSIDE_DBL_Y: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// 纯判定：两次左键按下沿是否构成系统双击（时间 + 位移阈值）。
+pub fn is_double_click(
+    first: Option<(Instant, [f32; 2])>,
+    now: Instant,
+    pos: [f32; 2],
+) -> bool {
+    match first {
+        Some((t, p)) => {
+            now.duration_since(t) <= Duration::from_millis(double_click_time_ms())
+                && (p[0] - pos[0]).abs() <= double_click_dist()[0]
+                && (p[1] - pos[1]).abs() <= double_click_dist()[1]
+        }
+        None => false,
+    }
+}
+
+/// 取走一次全局左键双击的物理坐标；无新事件返回 None。
+pub fn poll_outside_double_click() -> Option<[f32; 2]> {
+    let ev = OUTSIDE_DBL_EVENT.load(std::sync::atomic::Ordering::Relaxed);
+    if ev == 0 || unsafe { WaitForSingleObject(ev as HANDLE, 0) } != WAIT_OBJECT_0 {
+        return None;
+    }
+    use std::sync::atomic::Ordering;
+    Some([
+        f32::from_bits(OUTSIDE_DBL_X.load(Ordering::Relaxed)),
+        f32::from_bits(OUTSIDE_DBL_Y.load(Ordering::Relaxed)),
+    ])
+}
 
 /// 当前生效的手势参数，改绑后即时更新（原子读写，轮询线程无需重启）。
 static PEEK_DOUBLE_VK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x12); // VK_MENU
@@ -1197,8 +1385,13 @@ pub fn install_peek_hook() -> (isize, isize) {
     let esc = unsafe {
         CreateEventW(ptr::null(), 1, 0, wide("Local\\SliPin_Peek_Escape_Event").as_ptr())
     } as isize;
+    // 自动重置事件：左键双击只唤醒一次，只旁听、不拦截。
+    let dbl_ev = unsafe {
+        CreateEventW(ptr::null(), 0, 0, wide("Local\\SliPin_Outside_DoubleClick_Event").as_ptr())
+    } as isize;
     PEEK_RAISE_EVENT.store(raise, Ordering::Relaxed);
     PEEK_ESCAPE_EVENT.store(esc, Ordering::Relaxed);
+    OUTSIDE_DBL_EVENT.store(dbl_ev, Ordering::Relaxed);
 
     // 不用 WH_KEYBOARD_LL：Win7+ 的 LowLevelHooksTimeout 会在拖动桌面便签等场景下
     // 静默摘除低层钩子，反复重装还会扰动系统全局钩子链。GetAsyncKeyState 轮询不挂钩、
@@ -1212,6 +1405,8 @@ pub fn install_peek_hook() -> (isize, isize) {
         let mut mod_down = false;
         let mut last_mod_up: Option<std::time::Instant> = None;
         let mut dirty = false;
+        let mut prev_lbutton = false;
+        let mut last_lbutton_click: Option<(Instant, [f32; 2])> = None;
         loop {
             let target_vk = PEEK_DOUBLE_VK.load(Ordering::Relaxed);
             let window_ms = PEEK_WINDOW_MS.load(Ordering::Relaxed) as u128;
@@ -1221,6 +1416,27 @@ pub fn install_peek_hook() -> (isize, isize) {
             for (vk, slot) in down.iter_mut().enumerate() {
                 *slot = (unsafe { GetAsyncKeyState(vk as i32) } as u16) & 0x8000 != 0;
             }
+            // 左键按下沿（10ms 采样，可分辨 150ms 主循环间隔内的快速双击）。
+            // 只置事件、不拦截任何窗口的正常双击。
+            let lbutton = down[VK_LBUTTON as usize];
+            if lbutton && !prev_lbutton {
+                let now = Instant::now();
+                let mut pt: POINT = unsafe { std::mem::zeroed() };
+                unsafe { GetCursorPos(&mut pt); }
+                let pos = [pt.x as f32, pt.y as f32];
+                if is_double_click(last_lbutton_click, now, pos) {
+                    OUTSIDE_DBL_X.store(pos[0].to_bits(), Ordering::Relaxed);
+                    OUTSIDE_DBL_Y.store(pos[1].to_bits(), Ordering::Relaxed);
+                    let ev = OUTSIDE_DBL_EVENT.load(Ordering::Relaxed);
+                    if ev != 0 {
+                        unsafe { SetEvent(ev as HANDLE); }
+                    }
+                    last_lbutton_click = None;
+                } else {
+                    last_lbutton_click = Some((now, pos));
+                }
+            }
+            prev_lbutton = lbutton;
             // 退回键按下边沿：只置事件、不拦截，便签弹窗自身的 Esc 关闭仍可用。
             if down[restore_vk] && !prev[restore_vk] {
                 let ev = PEEK_ESCAPE_EVENT.load(Ordering::Relaxed);
@@ -1264,7 +1480,10 @@ pub fn install_peek_hook() -> (isize, isize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{autostart_enabled, is_peek_mod_vk, is_toolwindow, peek_double_vk, peek_restore_vk, set_autostart};
+    use super::{
+        autostart_enabled, double_click_dist, double_click_time_ms, is_double_click,
+        is_peek_mod_vk, is_toolwindow, peek_double_vk, peek_restore_vk, set_autostart,
+    };
 
     #[test]
     fn peek_vk_mapping() {
@@ -1321,5 +1540,29 @@ mod tests {
         );
         // 只要有一张普通便签，任务栏就应出现软件图标。
         assert!(!is_toolwindow(false, false), "存在普通便签时任务栏应显示图标");
+    }
+
+    #[test]
+    fn double_click_respects_system_time_and_distance() {
+        let t0 = std::time::Instant::now();
+        let dist = double_click_dist();
+        let near = [100.0 + dist[0] * 0.5, 200.0 + dist[1] * 0.5];
+        let far = [100.0 + dist[0] + 20.0, 200.0];
+        assert!(is_double_click(
+            Some((t0, [100.0, 200.0])),
+            t0 + std::time::Duration::from_millis(150),
+            near,
+        ));
+        assert!(!is_double_click(
+            Some((t0, [100.0, 200.0])),
+            t0 + std::time::Duration::from_millis(double_click_time_ms() + 200),
+            near,
+        ));
+        assert!(!is_double_click(
+            Some((t0, [100.0, 200.0])),
+            t0 + std::time::Duration::from_millis(100),
+            far,
+        ));
+        assert!(!is_double_click(None, t0, near));
     }
 }

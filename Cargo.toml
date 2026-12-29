@@ -1,6 +1,6 @@
 [package]
 name = "SliPin"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 rust-version = "1.95"
 build = "build.rs"
@@ -26,13 +26,19 @@ tray-icon = "0.28"
 # 成熟常用的 Markdown 解析器（mdBook 同款），只解析不自绘渲染。
 pulldown-cmark = "0.13"
 
-# 元数据持久化（便签正文另存为纯 *.md）。
+# 元数据持久化（便签正文另存为纯 *.md）；JSON 响应复用 serde_yaml 解析，不另引 JSON crate。
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
+
+# 自动更新：SHA-256 校验与 zip 内单个 exe 的 deflate 解压（纯 Rust，无系统运行库）。
+sha2 = "0.10"
+flate2 = { version = "1", default-features = false, features = ["miniz_oxide"] }
 
 # 微软官方精简 Win32 绑定；与 eframe/tray-icon 内部的 windows-sys 版本复用。
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_Storage_FileSystem",
     "Win32_Security",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Gdi",

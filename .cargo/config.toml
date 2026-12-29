@@ -4,7 +4,13 @@ target = "x86_64-pc-windows-gnu"
 
 [target.x86_64-pc-windows-gnu]
 linker = "gcc"
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    # 去掉 panic/调试位置信息里嵌入的构建机用户名与工作目录（依赖的 file!() 会带出绝对路径）。
+    '--remap-path-prefix=D:\Files\WorkBuddy\2026-12-22-11-45-18\SliPin-repo=.',
+    '--remap-path-prefix=C:\Users\Administrator\.cargo=/cargo',
+    '--remap-path-prefix=C:\Users\Administrator=~',
+]
 
 # 说明：静态 CRT 后 exe 只依赖 Windows 系统 DLL（KERNEL32/USER32/GDI32/OPENGL32 等），
 # 不需要 VC++ 运行库，也不需要任何安装程序。

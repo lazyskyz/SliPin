@@ -1,63 +1,108 @@
 //! 右键菜单：展示态没有任何可见按钮，所有操作都从这里进入。
 
-use crate::note::{now_sec, Mode, Note, NoteColor};
-use crate::scene::{SceneConfig, MAX_SCENE_GROUPS, MAX_SCENE_ITEMS};
+use crate::note::{now_sec, Mode, Note};
 use crate::ui::{editor_view, EditCommand, NoteAction};
-use egui::{Id, RichText, Ui};
+use egui::{Context, RichText, Ui};
 
-/// 右键菜单里「重命名便签」的输入状态：immediate 视口每帧重建，
-/// 输入缓冲必须存 ctx data 才能跨帧保留。key 带便签 id 避免多便签串台。
-#[derive(Clone, Default)]
-struct RenameState {
-    owner: String,
-    buffer: String,
-}
+/// 所有浮层白卡统一的圆角与内边距：弹出菜单 / 二级子菜单 / 提醒清单 /
+/// 回收站 / 删除提示条 / 快捷键设置行内选择面板共用，避免风格漂移。
+pub(crate) const POPUP_CORNER: u8 = 8;
+pub(crate) const POPUP_MARGIN_X: i8 = 8;
+pub(crate) const POPUP_MARGIN_Y: i8 = 6;
+/// 菜单行统一高度与左右文字缩进。
+pub(crate) const MENU_ROW_H: f32 = 24.0;
+pub(crate) const MENU_TEXT_PAD: f32 = 2.0;
+/// 右列弱色提示透明度与矢量勾描边，全菜单共用。
+pub(crate) const HINT_GAMMA: f32 = 0.6;
+pub(crate) const CHECK_STROKE_W: f32 = 1.4;
+pub(crate) const CHECK_STROKE_GAMMA: f32 = 0.75;
 
-fn rename_state_id() -> Id {
-    Id::unique("slipin_menu_rename")
-}
-
-/// 右列提示按此宽度对齐：视口宽 340 - 左右内边距 16 - item_spacing 8 - 余量 4。
-const MENU_CONTENT_W: f32 = 312.0;
+/// 菜单视口比内容区多出的宽度：恰好等于白卡左右内边距，使白卡铺满视口无透明边。
+pub(crate) const VIEWPORT_PAD: f32 = (POPUP_MARGIN_X * 2) as f32;
+/// 主文字与右列提示之间的最小留白。
+const GUTTER: f32 = 20.0;
 /// 二级子菜单统一宽度，使矢量勾右列对齐。
-const SUBMENU_W: f32 = 180.0;
+pub(crate) const SUBMENU_W: f32 = 180.0;
 
-fn text_width(ui: &Ui, s: &str, font: &egui::FontId) -> f32 {
-    ui.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::WHITE).size().x)
+/// 统一的浮层白卡外框（白色）。
+pub(crate) fn popup_frame() -> egui::Frame {
+    popup_frame_with_fill(egui::Color32::WHITE)
 }
 
-/// 菜单项文字 + 右对齐弱色提示（12px）。提示既用于快捷键，也用于「点击清除」等说明，
-/// 一律收进同一条右列，不随主文字长短漂移。
-fn labeled(ui: &Ui, text: &str, key: &str) -> egui::WidgetText {
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap = egui::text::TextWrapping::no_max_width();
-    let main_font = egui::TextStyle::Button.resolve(ui.style());
-    let hint_font = egui::TextStyle::Small.resolve(ui.style());
-    let ink = ui.visuals().text_color();
-    let normal = egui::TextFormat {
-        font_id: main_font.clone(),
-        color: ink,
-        ..Default::default()
-    };
-    job.append(text, 0.0, normal);
-    if !key.is_empty() {
-        let hspace = (MENU_CONTENT_W - text_width(ui, text, &main_font)
-            - text_width(ui, key, &hint_font) - 2.0).max(4.0);
-        job.append(key, hspace, egui::TextFormat {
-            font_id: hint_font,
-            color: ink.gamma_multiply(0.6),
-            ..Default::default()
-        });
+/// 带自定义底色的浮层白卡外框（删除提示条保留暖黄警示底色）。
+pub(crate) fn popup_frame_with_fill(fill: egui::Color32) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(fill)
+        .corner_radius(egui::CornerRadius::same(POPUP_CORNER))
+        .inner_margin(egui::Margin::symmetric(POPUP_MARGIN_X, POPUP_MARGIN_Y))
+}
+
+/// 右列弱色提示（改绑捕获/展开态用松石青强调）。
+pub(crate) fn hint_color(ink: egui::Color32, active: bool) -> egui::Color32 {
+    if active {
+        egui::Color32::from_rgb(0x0B, 0x6E, 0x7A)
+    } else {
+        ink.gamma_multiply(HINT_GAMMA)
     }
-    job.into()
 }
 
-/// 子菜单项：选中态由背景高亮 + 行尾矢量勾共同表达，三组统一。
-/// 勾用线段绘制，不依赖字体是否含 U+2713/2714 字形。
-pub(crate) fn checked_menu_row(ui: &mut Ui, text: &str, checked: bool, enabled: bool) -> egui::Response {
+fn measure(ctx: &Context, s: &str, font: &egui::FontId) -> f32 {
+    ctx.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::WHITE).size().x)
+}
+
+/// 右键菜单视口宽度按当前语言的内容自适应：固定 340px 会让短标签与右侧
+/// 快捷键之间留出大片空白。测量表覆盖所有状态（编辑态 / 锁定 / 置顶 / 临时提起态），
+/// 因此宽度不随便签状态跳动，右列提示始终对齐。
+pub(crate) fn content_width(ctx: &Context) -> f32 {
+    let style = ctx.style_of(ctx.theme());
+    let main_font = egui::TextStyle::Button.resolve(&style);
+    let small_font = egui::TextStyle::Small.resolve(&style);
+    let main_labels = [
+        "编辑内容…", "完成编辑（保存）", "复制", "剪切", "粘贴", "全选",
+        "重命名便签…", "隐藏到托盘", "取消钉到桌面", "钉到桌面", "退回桌面",
+        "取消窗口置顶", "窗口置顶", "便签颜色", "添加到便签场景",
+        "便签中心（搜索）", "删除此便签",
+    ];
+    let max_main = main_labels
+        .iter()
+        .map(|s| measure(ctx, &crate::i18n::t(s), &main_font))
+        .fold(0.0_f32, f32::max);
+    let hints = [
+        "Ctrl+E", "Ctrl+C", "Ctrl+X", "Ctrl+V", "Ctrl+A", "Ctrl+S",
+        "Ctrl+H", "Ctrl+L", "Ctrl+T", "Alt+C", "Ctrl+F", "Ctrl+Shift+Del",
+    ];
+    let max_hint = hints
+        .iter()
+        .map(|s| measure(ctx, s, &small_font))
+        .fold(0.0_f32, f32::max);
+    // 弱色信息行独占整行，不占右列，只需保证自身完整显示。
+    let weak = [
+        crate::i18n::fmt("行内提醒：{} · 共 {} 条", &[&"2 小时 15 分后", &3]),
+    ];
+    let max_weak = weak
+        .iter()
+        .map(|s| measure(ctx, s, &small_font))
+        .fold(0.0_f32, f32::max);
+    (max_main + GUTTER + max_hint + 6.0).max(max_weak + 4.0).clamp(192.0, 312.0)
+}
+
+pub(crate) fn viewport_width(ctx: &Context) -> f32 {
+    content_width(ctx) + VIEWPORT_PAD
+}
+
+/// 统一的菜单行：整行等宽命中、左绘主文字、右列弱色提示，行高固定 MENU_ROW_H。
+/// 右键菜单、齿轮菜单、二级子菜单与快捷键设置行全部复用此绘制规则。
+pub(crate) fn menu_row(
+    ui: &mut Ui,
+    text: &str,
+    hint: &str,
+    row_w: f32,
+    enabled: bool,
+    active: bool,
+) -> egui::Response {
     let resp = ui.add_enabled(
         enabled,
-        egui::Button::selectable(checked, "").min_size(egui::vec2(SUBMENU_W, 24.0)),
+        egui::Button::selectable(active, "").min_size(egui::vec2(row_w, MENU_ROW_H)),
     );
     let ink = if enabled {
         ui.visuals().text_color()
@@ -66,16 +111,39 @@ pub(crate) fn checked_menu_row(ui: &mut Ui, text: &str, checked: bool, enabled: 
     };
     let rect = resp.rect;
     ui.painter().text(
-        egui::pos2(rect.min.x + 2.0, rect.center().y),
+        egui::pos2(rect.min.x + MENU_TEXT_PAD, rect.center().y),
         egui::Align2::LEFT_CENTER,
         text.to_owned(),
         egui::TextStyle::Button.resolve(ui.style()),
         ink,
     );
+    if !hint.is_empty() {
+        ui.painter().text(
+            egui::pos2(rect.max.x - MENU_TEXT_PAD, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            hint.to_owned(),
+            egui::TextStyle::Small.resolve(ui.style()),
+            hint_color(ink, active),
+        );
+    }
+    resp
+}
+
+/// 子菜单项：选中态由背景高亮 + 行尾矢量勾共同表达，三组统一。
+/// 勾用线段绘制，不依赖字体是否含 U+2713/2714 字形。
+pub(crate) fn checked_menu_row(
+    ui: &mut Ui, text: &str, checked: bool, enabled: bool, row_w: f32,
+) -> egui::Response {
+    let resp = menu_row(ui, text, "", row_w, enabled, checked);
     if checked {
-        let cx = rect.max.x - 12.0;
-        let cy = rect.center().y;
-        let stroke = egui::Stroke::new(1.4, ink.gamma_multiply(0.75));
+        let ink = if enabled {
+            ui.visuals().text_color()
+        } else {
+            ui.visuals().widgets.inactive.fg_stroke.color
+        };
+        let cx = resp.rect.max.x - 10.0;
+        let cy = resp.rect.center().y;
+        let stroke = egui::Stroke::new(CHECK_STROKE_W, ink.gamma_multiply(CHECK_STROKE_GAMMA));
         ui.painter().line_segment(
             [egui::pos2(cx - 4.0, cy), egui::pos2(cx - 1.0, cy + 3.0)],
             stroke,
@@ -89,101 +157,57 @@ pub(crate) fn checked_menu_row(ui: &mut Ui, text: &str, checked: bool, enabled: 
 }
 
 /// 渲染一张便签的上下文菜单。
+/// `menu_origin` 为本菜单视口的屏幕左上角，供二级子菜单定位独立视口。
 pub fn show(
     ui: &mut Ui,
     note: &mut Note,
-    index: usize,
-    total: usize,
-    scenes: &SceneConfig,
+    _index: usize,
+    _total: usize,
+    peek_raised: bool,
+    menu_origin: [f32; 2],
+    submenu_open: &mut Option<crate::ui::SubmenuTarget>,
     actions: &mut Vec<NoteAction>,
-) {
+) -> bool {
     let id = note.id.clone();
-
-    // 重命名态：菜单切换成单行输入框，回车/「确定」提交，「取消」放弃。
-    // 输入缓冲存 ctx data，跨 immediate 视口的逐帧重建保留。
     let ctx = ui.ctx().clone();
-    let rsid = rename_state_id();
-    let rename = ctx.data(|d| d.get_temp::<RenameState>(rsid));
-    if let Some(mut rs) = rename {
-        if rs.owner == id {
-            ui.label(RichText::new(crate::i18n::t("重命名便签")).strong());
-            ui.separator();
-            let resp = ui.text_edit_singleline(&mut rs.buffer);
-            resp.request_focus();
-            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-            let mut submit = false;
-            let mut cancel = false;
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_sized([60.0, 24.0], egui::Button::new(crate::i18n::t("确定"))).clicked() { submit = true; }
-                if ui.add_sized([60.0, 24.0], egui::Button::new(crate::i18n::t("取消"))).clicked() { cancel = true; }
-            });
-            if enter || submit {
-                let title = rs.buffer.trim().to_owned();
-                if !title.is_empty() {
-                    actions.push(NoteAction::RenameNote(id.clone(), title));
-                }
-                ctx.data_mut(|d| d.remove_temp::<RenameState>(rsid));
-                ui.close();
-                return;
-            }
-            if esc || cancel {
-                ctx.data_mut(|d| d.remove_temp::<RenameState>(rsid));
-                ui.close();
-                return;
-            }
-            ctx.data_mut(|d| d.insert_temp(rsid, rs));
-            return;
-        }
-    }
-
-    ui.label(
-        RichText::new(crate::i18n::fmt("便签 {} / {}", &[&(index + 1), &total])).strong(),
-    );
-    ui.separator();
+    let row_w = content_width(&ctx);
+    let row = |ui: &mut Ui, text: &str, hint: &str, enabled: bool| {
+        menu_row(ui, text, hint, row_w, enabled, false)
+    };
 
     // 编辑 / 完成编辑
     if note.mode == Mode::Editor {
         let has_sel = editor_view::has_selection(&ctx, &id);
-        if ui
-            .add_enabled(has_sel, egui::Button::new(labeled(ui, crate::i18n::t("复制"), "Ctrl+C")))
-            .clicked()
-        {
+        if row(ui, &crate::i18n::t("复制"), "Ctrl+C", has_sel).clicked() {
             actions.push(NoteAction::EditCommand(id.clone(), EditCommand::Copy));
-            ui.close();
+            return true;
         }
-        if ui
-            .add_enabled(has_sel, egui::Button::new(labeled(ui, crate::i18n::t("剪切"), "Ctrl+X")))
-            .clicked()
-        {
+        if row(ui, &crate::i18n::t("剪切"), "Ctrl+X", has_sel).clicked() {
             actions.push(NoteAction::EditCommand(id.clone(), EditCommand::Cut));
-            ui.close();
+            return true;
         }
-        if ui.button(labeled(ui, crate::i18n::t("粘贴"), "Ctrl+V")).clicked() {
+        if row(ui, &crate::i18n::t("粘贴"), "Ctrl+V", true).clicked() {
             actions.push(NoteAction::EditCommand(id.clone(), EditCommand::Paste));
-            ui.close();
+            return true;
         }
-        if ui.button(labeled(ui, crate::i18n::t("全选"), "Ctrl+A")).clicked() {
+        if row(ui, &crate::i18n::t("全选"), "Ctrl+A", true).clicked() {
             actions.push(NoteAction::EditCommand(id.clone(), EditCommand::SelectAll));
-            ui.close();
+            return true;
         }
         ui.separator();
-        if ui.button(labeled(ui, crate::i18n::t("完成编辑（保存）"), "Ctrl+S")).clicked() {
+        if row(ui, &crate::i18n::t("完成编辑（保存）"), "Ctrl+S", true).clicked() {
             actions.push(NoteAction::FinishEdit(id.clone()));
-            ui.close();
+            return true;
         }
-    } else if ui.button(labeled(ui, crate::i18n::t("编辑内容…"), "Ctrl+E")).clicked() {
+    } else if row(ui, &crate::i18n::t("编辑内容…"), "Ctrl+E", true).clicked() {
         actions.push(NoteAction::Edit(id.clone()));
-        ui.close();
+        return true;
     }
 
-    // 重命名便签：点后菜单切换成输入框（下一帧检测到 ctx data 状态）。
-    if ui.button(crate::i18n::t("重命名便签…")).clicked() {
-        ctx.data_mut(|d| d.insert_temp(rsid, RenameState {
-            owner: id.clone(),
-            buffer: note.title.clone(),
-        }));
-        ctx.request_repaint();
+    // 重命名便签：关闭菜单并让左上角名字进入原地输入态。
+    if row(ui, &crate::i18n::t("重命名便签…"), "", true).clicked() {
+        actions.push(NoteAction::StartRename(id.clone()));
+        return true;
     }
 
     // 行内 @时间 提醒：显示最近一条与总数，标记直接在正文里编辑。
@@ -201,76 +225,82 @@ pub fn show(
         }
     }
 
-    if ui.button(labeled(ui, crate::i18n::t("隐藏到托盘"), "Ctrl+H")).clicked() {
+    if row(ui, &crate::i18n::t("隐藏到托盘"), "Ctrl+H", true).clicked() {
         actions.push(NoteAction::Hide(id.clone()));
-        ui.close();
+        return true;
     }
 
     ui.separator();
 
-    // 锁定到桌面 / 解除锁定
-    let lock_label = if note.locked { crate::i18n::t("取消钉到桌面") } else { crate::i18n::t("钉到桌面上（Win+D 不隐藏）") };
-    if ui.button(labeled(ui, lock_label, "Ctrl+L")).clicked()
-    {
-        actions.push(NoteAction::SetLocked(id.clone(), !note.locked));
-        ui.close();
+    // 临时提起态：复用这一行给出「退回桌面」入口，不显示快捷键，也不改 locked 存档。
+    // 平时仍是「钉到桌面 / 取消钉到桌面」，Win+D 说明退到悬停提示。
+    if peek_raised {
+        if row(ui, &crate::i18n::t("退回桌面"), "", true).clicked() {
+            actions.push(NoteAction::ExitPeek);
+            return true;
+        }
+    } else {
+        let lock_label = if note.locked { crate::i18n::t("取消钉到桌面") } else { crate::i18n::t("钉到桌面") };
+        let lock_btn = row(ui, &lock_label, "Ctrl+L", true);
+        if !note.locked {
+            lock_btn.clone().on_hover_text(crate::i18n::t("钉到桌面后 Win+D 不隐藏"));
+        }
+        if lock_btn.clicked() {
+            actions.push(NoteAction::SetLocked(id.clone(), !note.locked));
+            return true;
+        }
     }
 
     // 窗口置顶。置顶会自动解除锁定，所以锁定态下也一直显示，
     // 与顶部工具栏菱形按钮行为一致。
     let top_label = if note.topmost { crate::i18n::t("取消窗口置顶") } else { crate::i18n::t("窗口置顶") };
-    if ui.button(labeled(ui, top_label, "Ctrl+T")).clicked()
-    {
+    if row(ui, &top_label, "Ctrl+T", true).clicked() {
         actions.push(NoteAction::SetTopmost(id.clone(), !note.topmost));
-        ui.close();
+        return true;
     }
 
-    // 三色便签
-    ui.menu_button(labeled(ui, crate::i18n::t("便签颜色"), "Alt+C"), |ui| {
-        ui.set_min_width(SUBMENU_W);
-        for c in NoteColor::all() {
-            let selected = note.color == c;
-            if checked_menu_row(ui, c.label(), selected, true).clicked() {
-                actions.push(NoteAction::SetColor(id.clone(), c));
-                ui.close();
-            }
-        }
-    });
+    // 三色便签：与语言子菜单同构，用独立视口白卡 + 矢量勾（避免内置弹层被裁切）。
+    let color_row = row(ui, &crate::i18n::t("便签颜色"), "Alt+C", true);
+    if color_row.clicked() {
+        *submenu_open = Some(crate::ui::SubmenuTarget {
+            kind: crate::ui::SubmenuKind::Color,
+            note_id: id.clone(),
+            pos: [
+                menu_origin[0] + color_row.rect.max.x + 2.0,
+                menu_origin[1] + color_row.rect.min.y - POPUP_MARGIN_Y as f32,
+            ],
+        });
+        return true;
+    }
 
     // 添加到便签场景：勾选 = 当前便签已在该组；点一下加入，再点移出。
-    // 满员且未加入的组灰掉，避免点了没反应的困惑。
-    ui.menu_button(crate::i18n::t("添加到便签场景"), |ui| {
-        ui.set_min_width(SUBMENU_W);
-        for gi in 0..MAX_SCENE_GROUPS {
-            let in_group = scenes.groups.get(gi)
-                .map(|g| g.items.iter().any(|it| it.id == id))
-                .unwrap_or(false);
-            let full = scenes.groups.get(gi)
-                .map(|g| g.items.len() >= MAX_SCENE_ITEMS)
-                .unwrap_or(false);
-            let name = scenes.display_name(gi);
-            let enabled = in_group || !full;
-            let resp = checked_menu_row(ui, &name, in_group, enabled);
-            if resp.clicked() {
-                actions.push(NoteAction::ToggleNoteInScene(id.clone(), gi));
-                ui.close();
-            }
-        }
-    });
+    let scene_row = row(ui, &crate::i18n::t("添加到便签场景"), "", true);
+    if scene_row.clicked() {
+        *submenu_open = Some(crate::ui::SubmenuTarget {
+            kind: crate::ui::SubmenuKind::Scene,
+            note_id: id.clone(),
+            pos: [
+                menu_origin[0] + scene_row.rect.max.x + 2.0,
+                menu_origin[1] + scene_row.rect.min.y - POPUP_MARGIN_Y as f32,
+            ],
+        });
+        return true;
+    }
 
     ui.separator();
 
     // 便签中心搜索（原在设置面板，齿轮移除后迁入右键菜单）。
-    if ui.button(labeled(ui, crate::i18n::t("便签中心（搜索）"), "Ctrl+F")).clicked() {
+    if row(ui, &crate::i18n::t("便签中心（搜索）"), "Ctrl+F", true).clicked() {
         actions.push(NoteAction::OpenFinder);
-        ui.close();
+        return true;
     }
 
     ui.separator();
 
     // 「显示全部 / 全部隐藏 / 退出」统一由系统托盘菜单提供，便签右键菜单不再重复。
-    if ui.button(labeled(ui, crate::i18n::t("删除此便签"), "Ctrl+Shift+Del")).clicked() {
+    if row(ui, &crate::i18n::t("删除此便签"), "Ctrl+Shift+Del", true).clicked() {
         actions.push(NoteAction::DeleteImmediate(id.clone()));
-        ui.close();
+        return true;
     }
+    false
 }

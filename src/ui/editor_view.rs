@@ -1,6 +1,5 @@
-//! 编辑态：照 Better Stickies 截图重做。
-//! 顶部工具条（下拉 / 修改时间 / 设置 / 删除 / 锁 / 层叠 / 隐藏）+ 标签页栏 +
-//! Markdown 编辑区 + 底部格式栏（H1 H2 B I 调色盘 复选框 列表 铃铛 +）。
+//! 编辑态：顶部工具条（便签名 / 删除 / 齿轮设置 / 置顶 / 图钉 / 隐藏正文 / 关闭）
+//! + Markdown 编辑区 + 底部格式栏（H1 H2 B I 调色盘 复选框 列表 铃铛 +）。
 
 use crate::note::{now_sec, Note};
 use crate::platform::win32;
@@ -12,6 +11,7 @@ use crate::ui::NoteAction;
 use egui::text::{CCursor, CCursorRange};
 use egui::widgets::text_edit::TextEditState;
 use egui::{Color32, Frame, FontId, Pos2, Rect, Response, RichText, Ui, UiBuilder};
+use std::time::{Duration, Instant};
 
 /// 浅黄 chip 图标按钮：按钮本体只提供命中区与 hover，图标用 Painter 手绘覆盖其上。
 /// 不用 Unicode 符号做字体文字——中文主字体不含符号字形会渲染成方框豆腐块。
@@ -37,10 +37,10 @@ fn icon_button(ui: &mut Ui, icon: Icon, chip: Color32, ink: Color32, tip: &str) 
 /// 字号增大一号（微软雅黑 15），对齐用户「图标/文字都放大、含义看得清」的要求。
 /// `active` 为锁定态（无选区点 B/I 后待输入样式开启）：按钮压暗并加描边，
 /// 像记事本那样让用户看出「接下来输入会带这个样式」。
-fn fmt_button(ui: &mut Ui, label: RichText, chip: Color32, tip: &str, active: bool) -> Response {
+fn fmt_button(ui: &mut Ui, label: RichText, chip: Color32, ink: Color32, tip: &str, active: bool) -> Response {
     let saved_hover = ui.visuals().widgets.hovered.bg_fill;
     ui.visuals_mut().widgets.hovered.bg_fill = chip.lerp_to_gamma(Color32::WHITE, 0.16);
-    let label = label.size(15.0).color(Color32::BLACK);
+    let label = label.size(15.0).color(ink);
     let fill = if active { chip.gamma_multiply(0.78) } else { chip };
     let mut btn = egui::Button::new(label)
         .fill(fill)
@@ -99,7 +99,7 @@ fn gear_menu_button(
     actions: &mut Vec<NoteAction>,
 ) {
     let btn = egui::Button::new("")
-        .min_size(egui::vec2(26.0, 22.0))
+        .min_size(egui::vec2(GEAR_BTN_W, TOOLBAR_BTN_H))
         .fill(chip)
         .corner_radius(5.0);
     let resp = ui.add(btn);
@@ -107,7 +107,7 @@ fn gear_menu_button(
     if resp.clicked() {
         actions.push(NoteAction::OpenGearMenu(note_id.to_owned()));
     }
-    resp.on_hover_text(crate::i18n::t("设置（便签 / 字体 / 快捷键 / 使用说明 / 关于）"));
+    resp.on_hover_text(crate::i18n::t("设置"));
 }
 
 /// 底部格式栏带下拉的图标按钮：图标大一号、命中区放大。
@@ -129,6 +129,104 @@ fn bar_icon_menu_button(
     resp.on_hover_text(tip)
 }
 
+/// 按给定字体逐字度量截断，给省略号预留宽度，避免长便签名撑破顶部工具条。
+fn truncate_with_font(ui: &Ui, text: &str, font: &FontId, max_w: f32) -> String {
+    if max_w <= 12.0 {
+        return String::new();
+    }
+    let (widths, ellipsis_w) = ui.ctx().fonts_mut(|f| {
+        (
+            text.chars().map(|c| f.glyph_width(font, c)).collect::<Vec<_>>(),
+            f.glyph_width(font, '…'),
+        )
+    });
+    let ellipsis_w = if ellipsis_w > 0.0 { ellipsis_w } else { 12.0 };
+    let mut w = 0.0;
+    let mut out = String::new();
+    for (ch, cw) in text.chars().zip(widths) {
+        let cw = if cw > 0.0 { cw } else if ch.is_ascii() { 6.5 } else { 12.0 };
+        if w + cw + ellipsis_w > max_w {
+            return format!("{out}…");
+        }
+        w += cw;
+        out.push(ch);
+    }
+    out
+}
+
+/// 顶部工具条按钮统一高度（与 icon_button 的 26×22 一致）。
+const TOOLBAR_BTN_H: f32 = 22.0;
+/// 齿轮按钮宽度，同时用于计算「删除」到「齿轮」的最小间距。
+const GEAR_BTN_W: f32 = 26.0;
+/// 长名字时「删除」与右侧「齿轮」之间至少保留两个齿轮按钮的宽度。
+const TOOLBAR_MIN_GAP: f32 = 2.0 * GEAR_BTN_W;
+/// 右侧图标组（齿轮 + 4 枚图标按钮 + 内部 item_spacing）的估算宽度，供弹性留白计算。
+const TOOLBAR_RIGHT_W: f32 = 172.0;
+
+/// 便签名原地重命名的跨帧输入态：Enter 提交，Esc 放弃；
+/// 失焦 / 窗外单击进入约一个系统双击周期的宽限期，期内窗外双击确认，期满放弃且不写盘。
+#[derive(Clone, Default)]
+struct InlineRenameState {
+    owner: String,
+    buffer: String,
+    armed: bool,
+    /// 失焦后的放弃时刻；期内留待窗外双击确认。
+    abandon_after: Option<Instant>,
+}
+
+fn inline_rename_id() -> egui::Id {
+    egui::Id::unique("slipin_inline_rename")
+}
+
+fn rename_grace() -> Duration {
+    Duration::from_millis(win32::double_click_time_ms())
+}
+
+/// 指定便签是否正处于原地重命名输入态（用于强制显示工具条、守卫正文 Esc）。
+pub fn inline_rename_active(ctx: &egui::Context, id: &str) -> bool {
+    ctx.data(|d| d.get_temp::<InlineRenameState>(inline_rename_id()))
+        .map_or(false, |s| s.owner == id)
+}
+
+/// 进入原地重命名：预置当前标题，首帧请求输入焦点。
+pub fn begin_rename(ctx: &egui::Context, id: &str, current: &str) {
+    ctx.data_mut(|d| d.insert_temp(inline_rename_id(), InlineRenameState {
+        owner: id.to_owned(),
+        buffer: current.to_owned(),
+        armed: false,
+        abandon_after: None,
+    }));
+}
+
+/// 取消原地重命名（不改动便签标题）。
+pub fn cancel_rename(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove_temp::<InlineRenameState>(inline_rename_id()));
+}
+
+/// 每帧检查重命名宽限期：期满按放弃处理，与 Esc/失焦放弃一致、不写盘。
+pub fn tick_rename_grace(ctx: &egui::Context) {
+    let expired = ctx.data(|d| d.get_temp::<InlineRenameState>(inline_rename_id()))
+        .and_then(|s| s.abandon_after)
+        .map_or(false, |t| Instant::now() >= t);
+    if expired {
+        cancel_rename(ctx);
+    }
+}
+
+/// 全局左键双击落在**所有便签窗口之外**时调用：确认提交，返回 `(note_id, new_title)`。
+/// 双击时序由 win32 的 10ms 轮询线程按系统阈值判定，只旁听、不吞事件；
+/// 空标题返回 None 并退出输入态。
+pub fn confirm_rename_by_outside_double_click(ctx: &egui::Context) -> Option<(String, String)> {
+    let rs = ctx.data(|d| d.get_temp::<InlineRenameState>(inline_rename_id()))?;
+    cancel_rename(ctx);
+    let title = rs.buffer.trim().to_owned();
+    if title.is_empty() {
+        None
+    } else {
+        Some((rs.owner, title))
+    }
+}
+
 /// 顶部工具条：悬停态与编辑态共用。按钮浮在透明带上。
 /// 底色必须与便签纸面**绝对一致**：取 `paper_with_opacity(false)`，与 note_view
 /// 在悬停/编辑态绘制纸面用的颜色完全同源（含自定义纸面色与不透明度）。
@@ -142,18 +240,100 @@ pub fn toolbar(ui: &mut Ui, note: &mut Note, actions: &mut Vec<NoteAction>) {
 
     ui.horizontal(|ui| {
         let time = crate::platform::win32::format_local_datetime(note.modified / 1000);
-        // 时间片固定微软雅黑 12.5px + 加粗，对齐原型 .chip-time；
-        // 不跟随便签正文的字体设置。
+        // 左上角显示便签名字，原「最后修改时间」改为悬停浮动提示。
+        // 字体固定微软雅黑 12px + 加粗，不跟随便签正文的字体设置。
         let time_font = FontId::new(12.0, fonts::family("msyh"));
-        ui.add(egui::Button::new(
-            RichText::new(time).font(time_font).strong().color(ink),
-        ).fill(chip).corner_radius(5.0))
-            .on_hover_text(crate::i18n::t("最后修改时间"));
+        let title = if note.title == "无标题" || note.title.trim().is_empty() {
+            crate::i18n::t("无标题")
+        } else {
+            note.title.as_str()
+        };
+        // 右侧 5 枚图标 + 删除按钮 + 最小留白；长名字按像素截断，
+        // 保证「删除」与「齿轮」之间始终有呼吸距离。
+        let spacing = ui.spacing().item_spacing.x;
+        let max_w = (ui.available_width()
+            - TOOLBAR_RIGHT_W - 26.0 - 2.0 * spacing - TOOLBAR_MIN_GAP)
+            .clamp(48.0, 210.0);
 
-        // 删除按钮移到左侧，紧挨在时间后面。
+        let rsid = inline_rename_id();
+        let inline = ui.ctx().data(|d| d.get_temp::<InlineRenameState>(rsid))
+            .filter(|s| s.owner == id);
+        if let Some(mut rs) = inline {
+            // 原地重命名：在名字 chip 位置直接换成单行输入框，不弹独立视口。
+            let edit_id = egui::Id::unique(("slipin_inline_rename_edit", &id));
+            // 编辑态与正常 chip 同底色、同描边，不出现白底蓝框。
+            let saved_selection = ui.visuals().selection.stroke;
+            let saved_active = ui.visuals().widgets.active.bg_stroke;
+            let flat = egui::Stroke::new(1.0, chip);
+            ui.visuals_mut().selection.stroke = flat;
+            ui.visuals_mut().widgets.active.bg_stroke = flat;
+            let resp = ui.add_sized(
+                egui::vec2(max_w, TOOLBAR_BTN_H),
+                egui::TextEdit::singleline(&mut rs.buffer)
+                    .id(edit_id)
+                    .font(time_font)
+                    .text_color(ink)
+                    .background_color(chip)
+                    .desired_width(max_w),
+            );
+            ui.visuals_mut().selection.stroke = saved_selection;
+            ui.visuals_mut().widgets.active.bg_stroke = saved_active;
+            resp.clone().on_hover_text(crate::i18n::t("回车生效，Esc 取消，窗外双击确认"));
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if enter {
+                let new_title = rs.buffer.trim().to_owned();
+                if !new_title.is_empty() {
+                    actions.push(NoteAction::RenameNote(id.clone(), new_title));
+                }
+                cancel_rename(ui.ctx());
+            } else if esc {
+                // Esc 立即放弃：不改动标题，避免误改。
+                cancel_rename(ui.ctx());
+            } else {
+                if rs.armed && resp.lost_focus() && rs.abandon_after.is_none() {
+                    // 失焦不立即销毁，留一个系统双击周期等待窗外双击确认；期满按放弃处理。
+                    rs.abandon_after = Some(Instant::now() + rename_grace());
+                }
+                if resp.has_focus() && rs.abandon_after.is_some() {
+                    // 焦点回到输入框：继续编辑，取消宽限。
+                    rs.abandon_after = None;
+                }
+                if !rs.armed {
+                    resp.request_focus();
+                    rs.armed = true;
+                }
+                ui.ctx().data_mut(|d| d.insert_temp(rsid, rs));
+            }
+        } else {
+            let shown = truncate_with_font(ui, title, &time_font, max_w);
+            let tip = format!(
+                "{}\n{}",
+                crate::i18n::fmt("最后修改时间：{}", &[&time]),
+                crate::i18n::t("点击可重命名"),
+            );
+            let resp = ui.add(
+                egui::Button::new(
+                    RichText::new(shown).font(time_font).strong().color(ink),
+                )
+                .min_size(egui::vec2(0.0, TOOLBAR_BTN_H))
+                .fill(chip)
+                .corner_radius(5.0),
+            );
+            if resp.clicked() {
+                actions.push(NoteAction::StartRename(id.clone()));
+            }
+            resp.on_hover_text(tip);
+        }
+
+        // 删除按钮移到左侧，紧挨在名字后面。
         if icon_button(ui, Icon::Trash, chip, ink, crate::i18n::t("删除此便签")).clicked() {
             actions.push(NoteAction::Delete(id.clone()));
         }
+
+        // 弹性留白：名字短时右侧图标组仍贴最右，长到上限时至少留 TOOLBAR_MIN_GAP。
+        let slack = (ui.available_width() - TOOLBAR_RIGHT_W).max(TOOLBAR_MIN_GAP);
+        ui.add_space(slack);
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             // right_to_left：先加的排在最右。最右=关闭（✕，隐藏到托盘保留数据），
@@ -167,7 +347,7 @@ pub fn toolbar(ui: &mut Ui, note: &mut Note, actions: &mut Vec<NoteAction>) {
                 ui,
                 if note.content_visible { Icon::EyeOff } else { Icon::Eye },
                 chip, ink,
-                if note.content_visible { crate::i18n::t("隐藏正文内容（再点显示）") } else { crate::i18n::t("显示正文内容") },
+                if note.content_visible { crate::i18n::t("隐藏正文") } else { crate::i18n::t("显示正文") },
             ).clicked() {
                 actions.push(NoteAction::ToggleContentVisible(id.clone()));
             }
@@ -178,7 +358,7 @@ pub fn toolbar(ui: &mut Ui, note: &mut Note, actions: &mut Vec<NoteAction>) {
                 Icon::Pin,
                 chip,
                 if note.locked { ink.gamma_multiply(0.6) } else { ink },
-                if note.locked { crate::i18n::t("已钉到桌面上，点击解除") } else { crate::i18n::t("钉到桌面上（Win+D 不隐藏）") },
+                if note.locked { crate::i18n::t("取消钉到桌面") } else { crate::i18n::t("钉到桌面") },
             ).clicked() {
                 actions.push(NoteAction::SetLocked(id.clone(), !note.locked));
             }
@@ -395,7 +575,9 @@ pub fn render(
     if resp.changed() {
         ui.ctx().data_mut(|d| d.remove_temp::<(usize, usize)>(format_key));
     }
-    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if !inline_rename_active(ui.ctx(), &id)
+        && ui.input(|i| i.key_pressed(egui::Key::Escape))
+    {
         actions.push(NoteAction::FinishEdit(id.clone()));
     }
     // Ctrl+滚轮缩放由 note_view 在 ScrollArea 之前统一处理（记事本规则，展示/编辑态都生效）。
@@ -477,7 +659,7 @@ fn render_blocks(
                 let blk_id = if bi == 0 {
                     edit_id
                 } else {
-                    egui::Id::unique(("ds_block", id.as_str(), bi))
+                    egui::Id::unique(("slipin_block", id.as_str(), bi))
                 };
                 let styles_snap = rich.styles.clone();
                 let layouter_font = font_id.clone();
@@ -534,7 +716,9 @@ fn render_blocks(
         let plain = note.edit_rich.as_ref().map(|r| r.plain.as_str()).unwrap_or("");
         apply_editor_jump(ui.ctx(), edit_id, plain, line);
     }
-    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if !inline_rename_active(ui.ctx(), &id)
+        && ui.input(|i| i.key_pressed(egui::Key::Escape))
+    {
         actions.push(NoteAction::FinishEdit(id.clone()));
     }
     TextEditState::load(ui.ctx(), edit_id)
@@ -591,7 +775,7 @@ fn draw_table_editor(
     }
 
     let cell_id = |r: usize, c: usize| {
-        egui::Id::unique(("ds_cell", note_id, bi, r, c))
+        egui::Id::unique(("slipin_cell", note_id, bi, r, c))
     };
     let mut focus_target: Option<egui::Id> = None;
     let mut append_row = false;
@@ -796,40 +980,99 @@ fn take_editor_focus(ctx: &egui::Context, note_id: &str) -> bool {
     })
 }
 
-/// 从「提醒清单」跳转：把便签正文光标落到指定行（0 起），由便签视口消费。
-pub fn queue_editor_jump(ctx: &egui::Context, note_id: &str, line: usize) {
-    ctx.data_mut(|d| d.insert_temp(editor_jump_request_id(), (note_id.to_owned(), line)));
+/// 跨视口正文光标定位目标。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditorJump {
+    /// 落到指定正文行行首（提醒清单「跳转」用）。
+    LineStart(usize),
+    /// 选中指定正文行 `@时间` 标记里的两位分钟，直接输入即可改分钟。
+    MinuteDigits(usize),
+}
+
+impl Default for EditorJump {
+    fn default() -> Self {
+        Self::LineStart(0)
+    }
+}
+
+/// 请求便签正文视口把光标落到指定位置，由便签视口消费。
+pub fn queue_editor_jump(ctx: &egui::Context, note_id: &str, jump: EditorJump) {
+    ctx.data_mut(|d| d.insert_temp(editor_jump_request_id(), (note_id.to_owned(), jump)));
 }
 
 fn editor_jump_request_id() -> egui::Id {
     egui::Id::unique("slipin_editor_jump_request")
 }
 
-fn take_editor_jump(ctx: &egui::Context, note_id: &str) -> Option<usize> {
+fn take_editor_jump(ctx: &egui::Context, note_id: &str) -> Option<EditorJump> {
     ctx.data_mut(|d| {
-        let hit = d.get_temp::<(String, usize)>(editor_jump_request_id());
+        let hit = d.get_temp::<(String, EditorJump)>(editor_jump_request_id());
         match hit {
-            Some((owner, line)) if owner == note_id => {
-                d.remove_temp::<(String, usize)>(editor_jump_request_id());
-                Some(line)
+            Some((owner, jump)) if owner == note_id => {
+                d.remove_temp::<(String, EditorJump)>(editor_jump_request_id());
+                Some(jump)
             }
             _ => None,
         }
     })
 }
 
-/// 把字符索引定位到正文第 `line` 行的行首，并让 TextEdit 获得焦点。
-fn apply_editor_jump(ctx: &egui::Context, edit_id: egui::Id, plain: &str, line: usize) {
-    let char_idx = plain
-        .char_indices()
-        .filter(|&(_, c)| c == '\n')
-        .nth(line)
-        .map(|(i, _)| i + 1)
+/// 第 `line` 行（0 起）行首的字符索引；超出行数时落到文末。
+pub fn line_start_char_idx(plain: &str, line: usize) -> usize {
+    let byte_idx = if line == 0 {
+        0
+    } else {
+        plain
+            .char_indices()
+            .filter(|&(_, c)| c == '\n')
+            .nth(line - 1)
+            .map(|(i, _)| i + 1)
+            .unwrap_or(plain.len())
+    };
+    plain[..byte_idx].chars().count()
+}
+
+/// 在编辑缓冲 plain 的指定行中找出 `@HH:MM` 末尾两位分钟的字符区间 [a, b)。
+/// 复用提醒标记解析器定位合法 `@时间`，行内其它冒号（如 `说明:12`）不会误命中。
+pub fn minute_char_range(plain: &str, line: usize) -> Option<(usize, usize)> {
+    let line_start = if line == 0 {
+        0
+    } else {
+        plain
+            .char_indices()
+            .filter(|&(_, c)| c == '\n')
+            .nth(line - 1)
+            .map(|(i, _)| i + 1)
+            .unwrap_or(plain.len())
+    };
+    let line_end = plain[line_start..]
+        .find('\n')
+        .map(|i| line_start + i)
         .unwrap_or(plain.len());
-    let char_idx = plain[..char_idx].chars().count();
+    let content = plain[line_start..line_end].trim_end_matches('\r');
+    let marker = crate::reminder::first_stamp_in_line(content, crate::note::now_sec())?;
+    let base = plain[..line_start].chars().count();
+    let a = base + content[..marker.end - 2].chars().count();
+    Some((a, a + 2))
+}
+
+/// 按跳转目标设置 TextEdit 选区，并让 TextEdit 获得焦点。
+fn apply_editor_jump(ctx: &egui::Context, edit_id: egui::Id, plain: &str, jump: EditorJump) {
+    let (a, b) = match jump {
+        EditorJump::LineStart(line) => {
+            let char_idx = line_start_char_idx(plain, line);
+            (char_idx, char_idx)
+        }
+        EditorJump::MinuteDigits(line) => minute_char_range(plain, line)
+            .unwrap_or_else(|| {
+                let char_idx = line_start_char_idx(plain, line);
+                (char_idx, char_idx)
+            }),
+    };
     if let Some(mut state) = TextEditState::load(ctx, edit_id) {
-        state.cursor.set_char_range(Some(CCursorRange::one(
-            CCursor::new(char_idx),
+        state.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(a),
+            CCursor::new(b),
         )));
         state.store(ctx, edit_id);
     }
@@ -934,7 +1177,7 @@ struct LinkDialogState {
 }
 
 fn link_dialog_id(note_id: &str) -> egui::Id {
-    egui::Id::unique(("ds_link_dialog", note_id))
+    egui::Id::unique(("slipin_link_dialog", note_id))
 }
 
 /// 链接弹窗的用户意图。
@@ -964,7 +1207,7 @@ pub fn link_picker_contents(ui: &mut Ui, url: &mut String, id_salt: &str) -> Lin
     let resp = ui.add_sized(
         [W, 24.0],
         egui::TextEdit::singleline(url)
-            .id(egui::Id::unique(("ds_link_input", id_salt)))
+            .id(egui::Id::unique(("slipin_link_input", id_salt)))
             .hint_text("https://example.com")
             .desired_width(W),
     );
@@ -1081,7 +1324,7 @@ fn table_picker_contents(
     ui.label(RichText::new(crate::i18n::t("插入表")).small().strong());
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
     let mut cells: Vec<(usize, usize, egui::Rect, Response)> = Vec::new();
-    egui::Grid::new("ds_table_picker_grid")
+    egui::Grid::new("slipin_table_picker_grid")
         .spacing(egui::vec2(2.0, 2.0))
         .show(ui, |ui| {
             for r in 0..5 {
@@ -1132,6 +1375,16 @@ fn table_picker_contents(
     false
 }
 
+/// 工具条按钮/下拉菜单项的悬停或显示文案：名称 + 有效快捷键（无绑定则只有名称）。
+/// 键位直接取自 ACTION_DEFS 默认绑定，避免文案里的快捷键与实际生效的绑定脱节。
+fn bar_tip(name: &'static str, action_id: Option<&str>) -> String {
+    let label = crate::i18n::t(name);
+    match action_id.and_then(crate::store::default_binding) {
+        Some(b) => crate::i18n::fmt("{} ({})", &[&label, &crate::ui::hotkeys::binding_label(&b)]),
+        None => label.to_owned(),
+    }
+}
+
 /// 底部通栏格式栏：只画按钮，画布底色与四角倒角由 note_view 统一绘制（这样
 /// 左右下角能与便签折线精确对齐）。`bar_rect` 是已定位好的整条工具栏矩形。
 /// H1/H2/B/I/+ 原型里本就是文字，保持；色/✓/≡/铃 换成矢量图标。
@@ -1167,7 +1420,13 @@ pub fn format_bar(
                     .corner_radius(5.0);
                 let (h_resp, _) = egui::containers::menu::MenuButton::from_button(h_btn)
                     .ui(ui, |ui| {
-                        for (level, label) in [(1u8, crate::i18n::t("标题")), (2u8, crate::i18n::t("副标题")), (0u8, crate::i18n::t("正文"))] {
+                        // 一/二级标题的默认 Ctrl+Alt+1/2 被系统全局场景热键优先消费，
+                        // 并非有效快捷键，故括号里只显示真正生效的「清除标题」组合。
+                        for (level, label) in [
+                            (1u8, bar_tip("标题", None)),
+                            (2u8, bar_tip("副标题", None)),
+                            (0u8, bar_tip("正文", Some("heading0"))),
+                        ] {
                             if ui.selectable_label(cur_level == level, label).clicked() {
                                 if let Some(rich) = note.edit_rich.as_mut() {
                                     rich_edit::set_heading(rich, sel_a, sel_b, level);
@@ -1179,15 +1438,18 @@ pub fn format_bar(
                             }
                         }
                     });
-                let _ = h_resp.on_hover_text(crate::i18n::t("标题级别：标题 / 副标题 / 正文"));
+                let _ = h_resp.on_hover_text(bar_tip("样式", None));
 
                 // 列表：紧随 H1，做成同类下拉菜单。「项目符号 / 编号」对齐 Windows 11
                 // 记事本（- / 1.），「任务列表」用标准 - [ ] / - [x]，展示态据此画 ⭕ / ✔。
-                bar_icon_menu_button(ui, Icon::List, bar_chip, bar_ink, crate::i18n::t("列表：项目符号 / 编号 / 任务"), |ui| {
-                    ui.label(RichText::new(crate::i18n::t("列表样式")).small().strong());
+                bar_icon_menu_button(ui, Icon::List, bar_chip, bar_ink, &bar_tip("列表样式", None), |ui| {
                     let cur = note.edit_rich.as_ref()
                         .and_then(|r| rich_edit::list_marker_at(&r.plain, sel_a));
-                    for (marker, label) in [("- ", crate::i18n::t("•  项目符号列表")), ("1. ", crate::i18n::t("1.  编号列表")), ("- [ ] ", crate::i18n::t("⭕ 任务列表"))] {
+                    for (marker, label) in [
+                        ("1. ", bar_tip("1.  编号列表", None)),
+                        ("- ", bar_tip("•  项目符号列表", Some("bullet"))),
+                        ("- [ ] ", bar_tip("○ 任务列表", Some("task_list"))),
+                    ] {
                         let active = cur.as_deref() == Some(marker);
                         if ui.selectable_label(active, label).clicked() {
                             let restored = if let Some(rich) = note.edit_rich.as_mut() {
@@ -1212,8 +1474,8 @@ pub fn format_bar(
                     .map(|r| style_button_active(r, rich_edit::StyleKind::Bold, sel_a, sel_b, &pending))
                     .unwrap_or(false);
                 if fmt_button(
-                    ui, RichText::new("B").strong(), bar_chip,
-                    crate::i18n::t("粗体"),
+                    ui, RichText::new("B").strong(), bar_chip, bar_ink,
+                    &bar_tip("加粗", Some("bold")),
                     b_active,
                 ).clicked() {
                     if sel_a != sel_b {
@@ -1238,8 +1500,8 @@ pub fn format_bar(
                     .map(|r| style_button_active(r, rich_edit::StyleKind::Italic, sel_a, sel_b, &pending))
                     .unwrap_or(false);
                 if fmt_button(
-                    ui, RichText::new("I").italics(), bar_chip,
-                    crate::i18n::t("斜体"),
+                    ui, RichText::new("I").italics(), bar_chip, bar_ink,
+                    &bar_tip("斜体", Some("italic")),
                     i_active,
                 ).clicked() {
                     if sel_a != sel_b {
@@ -1265,7 +1527,7 @@ pub fn format_bar(
                     .unwrap_or(false);
                 if bar_icon_button_compact(
                     ui, Icon::Strike, bar_chip, bar_ink,
-                    crate::i18n::t("删除线"),
+                    &bar_tip("删除线", Some("strike")),
                     s_active,
                 ).clicked() {
                     if sel_a != sel_b {
@@ -1293,7 +1555,7 @@ pub fn format_bar(
                 // 链接：普通按钮打开独立 Window 弹窗。不用 MenuButton——其 popup
                 // 里放 TextEdit 时，点击输入框导致焦点转移会立刻关闭菜单（egui 的
                 // close-on-click-outside 行为），表现为「一点输入框就消失」。
-                if bar_icon_button(ui, Icon::Link, bar_chip, bar_ink, crate::i18n::t("插入链接")).clicked() {
+                if bar_icon_button(ui, Icon::Link, bar_chip, bar_ink, &bar_tip("链接", Some("link"))).clicked() {
                     ui.ctx().data_mut(|d| {
                         d.insert_temp(
                             link_dialog_id(&id),
@@ -1310,7 +1572,7 @@ pub fn format_bar(
                 // 字体 / 字号已整合进齿轮 →「便签设置」面板；底部不再常驻 Aa 按钮。
                 // 复选框按钮已移除，功能并入「列表 ▾ → 任务列表」；删除线即勾选。
                 // 插入表格：记事本风格 5×5 网格选择器，插入 Markdown 表格语法。
-                bar_icon_menu_button(ui, Icon::Table, bar_chip, bar_ink, crate::i18n::t("插入表格"), |ui| {
+                bar_icon_menu_button(ui, Icon::Table, bar_chip, bar_ink, &bar_tip("表", None), |ui| {
                     if table_picker_contents(ui, note, actions, sel_a, sel_b, edit_id, format_key) {
                         ui.close();
                     }
@@ -1329,7 +1591,7 @@ pub fn format_bar(
                 // 所以先放 + 号（最右）、再放铃铛（其左），视觉顺序仍是「铃铛、+」。
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // + 号：与托盘/右键菜单的「新建便签」一致，弹一张全新便签。
-                    if fmt_button(ui, RichText::new("+"), bar_chip, crate::i18n::t("新建便签"), false).clicked() {
+                    if fmt_button(ui, RichText::new("+"), bar_chip, bar_ink, crate::i18n::t("新建便签"), false).clicked() {
                         actions.push(NoteAction::New);
                     }
                     let line = cursor_line(note, sel_a);
@@ -1355,7 +1617,7 @@ pub fn format_bar(
             let mut cancelled = false;
             let vctx = ctx.clone();
             egui::Window::new(crate::i18n::t("插入链接"))
-                .id(egui::Id::unique(("ds_link_win", id.as_str())))
+                .id(egui::Id::unique(("slipin_link_win", id.as_str())))
                 .collapsible(false)
                 .resizable(false)
                 .default_size([330.0, 130.0])
@@ -1450,7 +1712,7 @@ pub enum ReminderPick {
     Custom,
 }
 
-/// 行内提醒的快捷写入菜单：底栏铃铛与快捷键对话框（Ctrl+Shift+R）共用。
+/// 行内提醒的快捷写入菜单：底栏铃铛与快捷键对话框（Ctrl+Shift+Y）共用。
 /// 所有选项都作用于光标所在行，写入或替换该行的 `@时间`；点已有提醒行可清除。
 pub fn reminder_picker_contents(
     ui: &mut Ui,
@@ -1472,14 +1734,14 @@ pub fn reminder_picker_contents(
             &[&crate::reminder::format_remaining(m.due)],
         );
         if ui.button(label).on_hover_text(crate::i18n::t("点击清除")).clicked() {
-            actions.push(NoteAction::SetLineReminder(id.clone(), line, None));
+            actions.push(NoteAction::SetLineReminder(id.clone(), line, None, false, None));
             picked = ReminderPick::Chosen;
         }
         ui.separator();
     }
     for (secs, key) in [(300u64, "5 分钟后"), (1800, "30 分钟后"), (3600, "1 小时后")] {
         if ui.button(crate::i18n::t(key)).clicked() {
-            actions.push(NoteAction::SetLineReminder(id.clone(), line, Some(now + secs)));
+            actions.push(NoteAction::SetLineReminder(id.clone(), line, Some(now + secs), false, None));
             picked = ReminderPick::Chosen;
         }
     }
@@ -1488,5 +1750,19 @@ pub fn reminder_picker_contents(
         picked = ReminderPick::Custom;
     }
     picked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minute_char_range_selects_stamp_minutes_not_later_colon() {
+        let plain = "第一行\n交报表 @19:45 说明:12\n";
+        let (a, b) = minute_char_range(plain, 1).unwrap();
+        let chars: Vec<char> = plain.chars().collect();
+        assert_eq!(chars[a..b].iter().collect::<String>(), "45");
+        assert!(minute_char_range("无提醒 说明:12", 0).is_none());
+    }
 }
 

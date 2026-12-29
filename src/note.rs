@@ -1,18 +1,19 @@
-//! 便签数据模型：颜色、标签页、视图模式、单张便签。
+//! 便签数据模型：颜色、视图模式、单张便签。
 //!
-//! 正文以纯 Markdown 文本存在 `notes/<id>_tN.md`；标签标题 / 修改时间 / 提醒
-//! 存在 `index.yaml`。`#[serde(skip)]` 字段是运行时状态，重启后不恢复。
+//! 正文以纯 Markdown 文本存在 `slips/<id>.md`；标题 / 修改时间 / 外观等元数据
+//! 存在 `slipin.yaml`。`#[serde(skip)]` 字段是运行时状态，重启后不恢复。
 
 use egui::Color32;
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 八种便签颜色：两行等宽预设，顺序按暖浅 → 深冷协调排列。
-/// 上排：明黄 #FBC641、驼棕 #B9956A、黄色 #FFE8A3、松石青 #2E8B84；
+/// 上排：明黄 #FBC641、驼棕 #B9956A、藕粉 #F0C9CF、黑板绿 #274C43；
 /// 下排：钴蓝 #00489B、酒红 #A62B43、蓝色 #C6E1F4、紫色 #DED5F2
-/// （用户指定四色：明黄、驼棕、钴蓝、酒红；晨光纸保留：黄色、绿色、蓝色、紫色）。
-/// 默认正文墨色为纯黑 #000000；钴蓝与酒红两张深纸自动改用纯白 #FFFFFF
-/// （纯黑在其上仅 2.40:1 / 3.05:1 不可读，纯白 8.75:1 / 6.89:1），仍可手动选墨色。
+/// （用户指定四色：明黄、驼棕、钴蓝、酒红；其余四色：藕粉、黑板绿、蓝色、紫色）。
+/// 默认正文墨色为纯黑 #000000；钴蓝、酒红与黑板绿三张深纸自动改用浅墨
+/// （钴蓝/酒红纯白 #FFFFFF 达 8.75:1 / 6.89:1；黑板绿粉笔白 #E6E4D8 达 7.48:1），仍可手动选墨色。
+/// 黑板绿另成套绑定系统「楷体」（simkai），用户另行改过字体或文字色则不再覆盖。
 /// 格式栏与边框按纸面压暗 6% / 15% 派生。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum NoteColor {
@@ -37,8 +38,8 @@ impl NoteColor {
             NoteColor::Gold => Color32::from_rgb(251, 198, 65),    // #FBC641 明黄
             NoteColor::Tan => Color32::from_rgb(185, 149, 106),    // #B9956A 驼棕
             NoteColor::Berry => Color32::from_rgb(166, 43, 67),    // #A62B43 酒红
-            NoteColor::Yellow => Color32::from_rgb(255, 232, 163), // #FFE8A3 奶油鹅黄
-            NoteColor::Green => Color32::from_rgb(46, 139, 132),   // #2E8B84 松石青
+            NoteColor::Yellow => Color32::from_rgb(240, 201, 207), // #F0C9CF 藕粉
+            NoteColor::Green => Color32::from_rgb(39, 76, 67),     // #274C43 黑板绿
             NoteColor::Blue => Color32::from_rgb(198, 225, 244),   // #C6E1F4 薄雾天蓝
             NoteColor::Purple => Color32::from_rgb(222, 213, 242), // #DED5F2 丁香浅紫
         }
@@ -51,8 +52,8 @@ impl NoteColor {
             NoteColor::Gold => Color32::from_rgb(247, 195, 64),
             NoteColor::Tan => Color32::from_rgb(182, 147, 104),
             NoteColor::Berry => Color32::from_rgb(164, 42, 66),
-            NoteColor::Yellow => Color32::from_rgb(251, 229, 161),
-            NoteColor::Green => Color32::from_rgb(45, 137, 130),
+            NoteColor::Yellow => Color32::from_rgb(236, 198, 204),
+            NoteColor::Green => Color32::from_rgb(38, 75, 66),
             NoteColor::Blue => Color32::from_rgb(195, 222, 240),
             NoteColor::Purple => Color32::from_rgb(219, 210, 238),
         }
@@ -70,17 +71,19 @@ impl NoteColor {
             NoteColor::Gold => Color32::from_rgb(236, 186, 61),    // #ECBA3D
             NoteColor::Tan => Color32::from_rgb(174, 140, 100),    // #AE8C64
             NoteColor::Berry => Color32::from_rgb(156, 40, 63),    // #9C283F
-            NoteColor::Yellow => Color32::from_rgb(240, 218, 153), // #F0DA99
-            NoteColor::Green => Color32::from_rgb(43, 131, 124),   // #2B837C
+            NoteColor::Yellow => Color32::from_rgb(226, 189, 195), // #E2BDC3
+            NoteColor::Green => Color32::from_rgb(37, 71, 63),     // #25473F
             NoteColor::Blue => Color32::from_rgb(186, 212, 229),   // #BAD4E5
             NoteColor::Purple => Color32::from_rgb(209, 200, 227), // #D1C8E3
         }
     }
 
-    /// 默认正文墨色：浅色纸为纯黑 #000000；钴蓝与酒红深纸为纯白 #FFFFFF。
+    /// 默认正文墨色：浅色纸为纯黑 #000000；钴蓝与酒红深纸为纯白 #FFFFFF；
+    /// 黑板绿深纸为粉笔白 #E6E4D8（用户指定，与 #274C43 对比 7.48:1）。
     pub fn ink(self) -> Color32 {
         match self {
             NoteColor::Cobalt | NoteColor::Berry => Color32::WHITE,
+            NoteColor::Green => Color32::from_rgb(230, 228, 216),
             _ => Color32::BLACK,
         }
     }
@@ -92,8 +95,8 @@ impl NoteColor {
             NoteColor::Gold => Color32::from_rgb(213, 168, 55),    // #D5A837
             NoteColor::Tan => Color32::from_rgb(157, 127, 90),     // #9D7F5A
             NoteColor::Berry => Color32::from_rgb(141, 37, 57),    // #8D2539
-            NoteColor::Yellow => Color32::from_rgb(217, 197, 139), // #D9C58B
-            NoteColor::Green => Color32::from_rgb(39, 118, 112),   // #277670
+            NoteColor::Yellow => Color32::from_rgb(204, 171, 176), // #CCABB0
+            NoteColor::Green => Color32::from_rgb(33, 65, 57),     // #214139
             NoteColor::Blue => Color32::from_rgb(168, 191, 207),   // #A8BFCF
             NoteColor::Purple => Color32::from_rgb(189, 181, 206), // #BDB5CE
         }
@@ -105,10 +108,18 @@ impl NoteColor {
             NoteColor::Gold => crate::i18n::t("明黄"),
             NoteColor::Tan => crate::i18n::t("驼棕"),
             NoteColor::Berry => crate::i18n::t("酒红"),
-            NoteColor::Yellow => crate::i18n::t("黄色"),
-            NoteColor::Green => crate::i18n::t("松石青"),
+            NoteColor::Yellow => crate::i18n::t("藕粉"),
+            NoteColor::Green => crate::i18n::t("黑板绿"),
             NoteColor::Blue => crate::i18n::t("蓝色"),
             NoteColor::Purple => crate::i18n::t("紫色"),
+        }
+    }
+
+    /// 颜色成套预设对应的字体 key（仅黑板绿绑定系统「楷体」）；其余颜色不绑定字体。
+    pub fn preset_font(self) -> Option<&'static str> {
+        match self {
+            NoteColor::Green => Some("simkai"),
+            _ => None,
         }
     }
 
@@ -128,10 +139,9 @@ impl NoteColor {
 
 /// 三种配套字体颜色：纯黑默认 + 靛墨蓝（冷调深墨）+ 象牙白（暖调浅墨）。
 /// 最终八色明暗各半，因此除默认黑外，另两色一深一浅：
-/// 靛墨蓝在奶油鹅黄 / 薄雾天蓝 / 丁香浅紫 / 明黄上 7.3–9.6:1（AAA）；
-/// 松石青与纯黑对比 5.1:1（AA）；
-/// 象牙白在钴蓝 / 酒红上 8.2:1 / 6.4:1（AAA / AA）。
-/// 「默认」把 text_rgb 置回 None，实际墨色跟随便签纸面（浅纸纯黑、钴蓝与酒红纯白）。
+/// 靛墨蓝在藕粉 / 薄雾天蓝 / 丁香浅紫 / 明黄上 7.3–9.6:1（AAA）；
+/// 象牙白在钴蓝 / 酒红 / 黑板绿上 8.2:1 / 6.4:1 / 8.9:1（AAA / AA / AAA）。
+/// 「默认」把 text_rgb 置回 None，实际墨色跟随便签纸面（浅纸纯黑、钴蓝与酒红纯白、黑板绿粉笔白）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum InkPreset {
     #[default]
@@ -322,10 +332,13 @@ pub struct NoteStyle {
     /// 调整尺寸时锁定宽高比。
     #[serde(default)]
     pub lock_aspect: bool,
+    /// 用户是否手动改过字体或文字色；true 时切换颜色预设不覆盖其设置。
+    #[serde(default)]
+    pub style_customized: bool,
 }
 
 fn default_font_size() -> f32 { 18.0 }
-fn default_line_spacing() -> f32 { 1.0 }
+fn default_line_spacing() -> f32 { 1.25 }
 fn default_opacity() -> f32 { 0.95 }
 fn default_true() -> bool { true }
 
@@ -339,6 +352,7 @@ impl Default for NoteStyle {
             paper_rgb: None,
             opacity: default_opacity(),
             lock_aspect: false,
+            style_customized: false,
         }
     }
 }
@@ -534,21 +548,26 @@ mod tests {
         assert_eq!(NoteColor::Gold.paper(), Color32::from_rgb(251, 198, 65));
         assert_eq!(NoteColor::Tan.paper(), Color32::from_rgb(185, 149, 106));
         assert_eq!(NoteColor::Berry.paper(), Color32::from_rgb(166, 43, 67));
-        assert_eq!(NoteColor::Yellow.paper(), Color32::from_rgb(255, 232, 163));
-        assert_eq!(NoteColor::Green.paper(), Color32::from_rgb(46, 139, 132));
+        assert_eq!(NoteColor::Yellow.paper(), Color32::from_rgb(240, 201, 207));
+        assert_eq!(NoteColor::Green.paper(), Color32::from_rgb(39, 76, 67));
         assert_eq!(NoteColor::Blue.paper(), Color32::from_rgb(198, 225, 244));
         assert_eq!(NoteColor::Purple.paper(), Color32::from_rgb(222, 213, 242));
         assert_eq!(NoteColor::Berry.format_bar(), Color32::from_rgb(156, 40, 63));
         assert_eq!(NoteColor::Berry.border(), Color32::from_rgb(141, 37, 57));
         assert_eq!(NoteColor::Cobalt.format_bar(), Color32::from_rgb(0, 68, 146));
         assert_eq!(NoteColor::Tan.border(), Color32::from_rgb(157, 127, 90));
+        assert_eq!(NoteColor::Yellow.format_bar(), Color32::from_rgb(226, 189, 195));
+        assert_eq!(NoteColor::Yellow.border(), Color32::from_rgb(204, 171, 176));
+        assert_eq!(NoteColor::Green.format_bar(), Color32::from_rgb(37, 71, 63));
+        assert_eq!(NoteColor::Green.border(), Color32::from_rgb(33, 65, 57));
+        assert_eq!(NoteColor::Green.ink(), Color32::from_rgb(230, 228, 216));
         for c in NoteColor::all() {
             assert_eq!(
                 c.ink(),
-                if matches!(c, NoteColor::Cobalt | NoteColor::Berry) {
-                    Color32::WHITE
-                } else {
-                    Color32::BLACK
+                match c {
+                    NoteColor::Cobalt | NoteColor::Berry => Color32::WHITE,
+                    NoteColor::Green => Color32::from_rgb(230, 228, 216),
+                    _ => Color32::BLACK,
                 }
             );
             assert_eq!(c.chip(), c.paper());
@@ -568,6 +587,22 @@ mod tests {
             assert_eq!(InkPreset::from_rgb(p.rgb()), Some(p));
         }
         assert_eq!(InkPreset::from_rgb([1, 2, 3]), None);
+    }
+
+    #[test]
+    fn chalkboard_green_bundles_kaiti_font_and_default_spacing() {
+        assert_eq!(NoteColor::Green.preset_font(), Some("simkai"));
+        for c in NoteColor::all() {
+            if c != NoteColor::Green {
+                assert_eq!(c.preset_font(), None, "{c:?}");
+            }
+        }
+        let s = super::NoteStyle::default();
+        assert!(!s.style_customized);
+        assert!((s.line_spacing - 1.25).abs() < 0.001);
+        let legacy: super::NoteStyle = serde_yaml::from_str("font_size: 18\nopacity: 0.95\n").unwrap();
+        assert!(!legacy.style_customized);
+        assert!((legacy.line_spacing - 1.25).abs() < 0.001);
     }
 }
 

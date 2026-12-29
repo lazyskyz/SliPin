@@ -98,18 +98,21 @@ pub fn render_note(
     hotkeys::handle(&ctx, note, actions);
 
     // 记录窗口几何（拖动/缩放后持久化）。
-    let (outer, inner) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect));
-    if let Some(o) = outer {
-        let p = [o.min.x, o.min.y];
-        // 只接受仍然可见的坐标，避免窗口临时被摆到屏幕外时把坏坐标存档。
-        if win32::sane_pos(p, note.size) {
-            note.pos = p;
+    // DPI 切换瞬态期暂缓回写，避免 winit 调整窗口的中间帧污染存档尺寸/位置。
+    if !crate::ui::viewport_fit::note_geometry_frozen(&ctx) {
+        let (outer, inner) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect));
+        if let Some(o) = outer {
+            let p = [o.min.x, o.min.y];
+            // 只接受仍然可见的坐标，避免窗口临时被摆到屏幕外时把坏坐标存档。
+            if win32::sane_pos(p, note.size) {
+                note.pos = p;
+            }
         }
-    }
-    if let Some(i) = inner {
-        // 手动缩放期间不回写：inner_rect 可能滞后一帧，回写会抵消本次增量。
-        if note.resize_from.is_none() {
-            note.size = [i.width().max(120.0), i.height().max(80.0)];
+        if let Some(i) = inner {
+            // 手动缩放期间不回写：inner_rect 可能滞后一帧，回写会抵消本次增量。
+            if note.resize_from.is_none() {
+                note.size = [i.width().max(120.0), i.height().max(80.0)];
+            }
         }
     }
     // 用户点窗口关闭按钮 → 视为「隐藏到托盘」，不删除数据。
@@ -161,7 +164,10 @@ pub fn render_note(
         Pos2::new(rect.left() + 3.0, rect.top() + 30.0),
         Pos2::new(rect.right() - 3.0, rect.bottom() - 3.0),
     );
-    let show_toolbar = mode == Mode::Hover || mode == Mode::Editor;
+    // 原地重命名期间强制保留工具条，避免鼠标移开时输入框凭空消失。
+    let show_toolbar = mode == Mode::Hover
+        || mode == Mode::Editor
+        || editor_view::inline_rename_active(&ctx, &note.id);
 
     // ---- 四角折线矩形 + 底部通栏格式栏 ----
     // 纸面圆角 9，折线内缩 4：半径取 9-4=5 才是与纸面同心的圆弧（规格匹配）。
@@ -266,7 +272,7 @@ pub fn render_note(
     // 到达屏幕可用高度上限后不再增高，由上面的 ScrollArea 滚动兜底。
     // 用「历史最大自动高度」做迟滞：用户手动缩小窗口时不会立刻弹回去，
     // 但之后再输入更多内容、需要更高时仍会自动继续增高。
-    let auto_key = egui::Id::unique(("ds_auto_height", note.id.as_str()));
+    let auto_key = egui::Id::unique(("slipin_auto_height", note.id.as_str()));
     if !auto_height_enabled {
         // 字号缩放期间冻结「按内容自动增高」：记事本规则是只变文字、不变窗体。
         // 基线同步为当前高度，避免之后文字编辑时按旧缓存一次跳高。
@@ -274,7 +280,7 @@ pub fn render_note(
     } else if content_visible && content_height > 0.0 && note.resize_from.is_none() {
         let chrome_h = rect.height() - content_rect.height();
         let needed_h = chrome_h + 2.0 * margin + content_height;
-        let [_, sy, _, sh] = win32::virtual_screen();
+        let [_, sy, _, sh] = win32::virtual_screen_logical();
         // 预留边框/任务栏余量，避免底部格式栏被屏幕边缘裁掉。
         let max_h = (sh - 80.0).max(240.0);
         let mut target_h = needed_h.clamp(120.0, max_h);

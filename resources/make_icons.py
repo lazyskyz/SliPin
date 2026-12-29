@@ -1,7 +1,7 @@
-"""用用户提供的图标素材生成 DesktopSticky 多尺寸图标。
+"""用图标素材生成 SliPin 多尺寸图标。
 
-素材：resources/icon_source.png（黄色便签 + 红色回形针 + 绿/红叠层 + 右下折角，
-      1536x1536 RGB，浅灰网点白底）。
+素材：resources/icon_source.png（明黄便签 + 红色回形针 + 松石青/蓝色/紫色叠层，
+      四角圆角、无折角，浅灰网点白底）。
 处理：纯标准库解析 PNG → 抠掉网点白底（保留投影）→ 按主体裁成正方形
       → 预乘 alpha 盒式缩放 → 多尺寸 BMP 帧 ICO + 托盘 RGBA + 预览 PNG。
 

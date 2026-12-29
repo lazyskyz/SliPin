@@ -1,13 +1,33 @@
-//! 「便签场景」管理窗口：4 组场景，每组可改名 + 勾选便签（最多 9）+ 打开/刷新/清空。
+//! 「便签场景」管理窗口：5 组场景，每组可改名 + 勾选便签（最多 9）+ 打开/刷新/清空。
 //!
 //! 勾选即把该便签**当前状态**快照进场景（颜色 / 位置 / 大小 / 锁定 / 置顶）；
 //! 想更新已勾选便签的状态，点「刷新状态」。
+//! 呼出/收起同键切换；收起时若组内状态变化会询问是否更新快照。
 //! 变更即时写盘 + 重建托盘菜单（通过 NoteAction::SaveScene / RenameScene / ClearScene）。
 
 use crate::note::Note;
 use crate::scene::{self, SceneConfig, SceneItem, MAX_SCENE_ITEMS, MAX_SCENE_GROUPS};
 use crate::ui::NoteAction;
-use egui::Ui;
+use egui::{Id, Ui};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// 场景改名的「本次输入态」：改名仍逐字即时写盘，但记住聚焦瞬间的原名，
+/// 供 Esc 撤销本次连续输入（跨视口 lost_focus 不可靠，不能改成失焦提交）。
+#[derive(Clone, Default)]
+struct SceneRenameState {
+    focus_start: BTreeMap<usize, String>,
+    edited: BTreeSet<usize>,
+}
+
+fn rename_state_id() -> Id {
+    Id::unique("slipin_scene_rename")
+}
+
+/// 是否存在「已改动但未结束」的场景改名输入态；此时 Esc 应先撤销改名而非关闭窗口。
+pub fn rename_active(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<SceneRenameState>(rename_state_id()))
+        .map_or(false, |s| !s.edited.is_empty())
+}
 
 /// 渲染场景管理窗口内容。关闭统一走标题栏的 ×，内容里不再放关闭按钮。
 pub fn show(
@@ -16,17 +36,26 @@ pub fn show(
     notes: &[Note],
     actions: &mut Vec<NoteAction>,
 ) {
+    let ctx = ui.ctx().clone();
+    let rsid = rename_state_id();
+    let mut rename = ctx.data(|d| d.get_temp::<SceneRenameState>(rsid)).unwrap_or_default();
     ui.vertical(|ui| {
-        // 功能说明与快捷键均冗余：快捷键已在每组标题、功能由按钮自解释，不再占正文。
         scenes.ensure_groups(MAX_SCENE_GROUPS);
 
+        // 呼出选项：P1 开关，默认关（叠加显示）；勾上后呼出只留该组便签。
+        let mut hide_others = scenes.hide_others_on_open;
+        let cb = ui.checkbox(
+            &mut hide_others,
+            crate::i18n::t("呼出场景时隐藏其他便签"),
+        ).on_hover_text(crate::i18n::t("先隐藏当前可见的其他便签，只显示该组便签"));
+        if cb.clicked() {
+            actions.push(NoteAction::SetHideOthersOnOpen(hide_others));
+        }
+        ui.add(egui::Separator::default().horizontal().grow(5.0));
+
         for gi in 0..MAX_SCENE_GROUPS {
+            let name = scenes.numbered_name(gi);
             let group = &mut scenes.groups[gi];
-            let name = if group.name.trim().is_empty() {
-                crate::i18n::fmt("场景 {}", &[&(gi + 1)])
-            } else {
-                group.name.clone()
-            };
             let hint = format!("Ctrl+Alt+{}", gi + 1);
             // 折叠标题统一 15px 加粗 + 横线；快捷键提示 12px 弱色右对齐成列。
             let family = ui.style().text_styles
@@ -51,19 +80,48 @@ pub fn show(
                 ..Default::default()
             });
 
-            egui::CollapsingHeader::new(title).show(ui, |ui| {
+            // 标题随改名而变，必须给固定 id_salt，否则改名会换 ID、
+            // 折叠状态被重置并把正在输入的 TextEdit 卸载（只写入第一个字符）。
+            egui::CollapsingHeader::new(title)
+                .id_salt(("slipin_scene_group", gi))
+                .show(ui, |ui| {
                 ui.add(egui::Separator::default().horizontal().grow(5.0));
                 // 改名框：占位提示已说明用途，去掉多余的「名称」标签；
                 // 输入变化即写盘 + 重建托盘菜单（不用 lost_focus：跨视口不可靠）。
+                // Esc 撤销本次输入态内的所有改动，恢复聚焦前的名称并写盘。
+                let before = group.name.clone();
                 let name_id = egui::Id::unique(("scene_name", gi));
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut group.name)
                         .id(name_id)
                         .desired_width(150.0)
-                        .hint_text(crate::i18n::fmt("场景 {} —— 点此改名", &[&(gi + 1)])),
+                        .hint_text(crate::i18n::t("新场景 —— 点此改名")),
                 );
+                if resp.has_focus() {
+                    rename.focus_start.entry(gi).or_insert(before);
+                } else {
+                    rename.focus_start.remove(&gi);
+                    rename.edited.remove(&gi);
+                }
                 if resp.changed() {
+                    rename.edited.insert(gi);
                     actions.push(NoteAction::RenameScene(gi, group.name.clone()));
+                }
+                if resp.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    rename.focus_start.remove(&gi);
+                    rename.edited.remove(&gi);
+                }
+                if resp.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                    && rename.edited.contains(&gi)
+                {
+                    if let Some(orig) = rename.focus_start.get(&gi).cloned() {
+                        if group.name != orig {
+                            group.name = orig;
+                            actions.push(NoteAction::RenameScene(gi, group.name.clone()));
+                        }
+                    }
+                    rename.focus_start.remove(&gi);
+                    rename.edited.remove(&gi);
                 }
 
                 // 便签勾选列表：勾选 = 记入当前快照，取消 = 移出。
@@ -96,7 +154,9 @@ pub fn show(
                 });
 
                 ui.horizontal(|ui| {
-                    if ui.button(crate::i18n::t("打开")).clicked() {
+                    if ui.button(crate::i18n::t("打开")).on_hover_text(
+                        crate::i18n::t("打开 / 收起（同键切换）"),
+                    ).clicked() {
                         actions.push(NoteAction::OpenScene(gi));
                     }
                     if ui.button(crate::i18n::t("刷新状态")).on_hover_text(crate::i18n::t("用当前状态覆盖已勾选便签的快照")).clicked() {
@@ -114,4 +174,5 @@ pub fn show(
             });
         }
     });
+    ctx.data_mut(|d| d.insert_temp(rsid, rename));
 }

@@ -4,11 +4,13 @@
 use crate::store::{TrashEntry, TRASH_TTL_SECS};
 use crate::ui::NoteAction;
 use egui::{Color32, RichText, Ui};
+use std::time::{Duration, Instant};
 
 /// 回收站固定宽度（比提醒清单略宽，保证一行放得下复选框 / 标题 / 删除时间 / 剩余天数）。
 pub const TRASH_WIDTH: f32 = 340.0;
-pub const TRASH_MARGIN_X: f32 = 12.0;
-pub const TRASH_MARGIN_Y: f32 = 10.0;
+/// 与全局浮层白卡统一的内边距（见 ui::menu::POPUP_MARGIN_X/Y）。
+pub const TRASH_MARGIN_X: f32 = 8.0;
+pub const TRASH_MARGIN_Y: f32 = 6.0;
 /// 列表最大滚动高度，超过时滚动而不撑爆屏幕。
 const MAX_LIST_H: f32 = 360.0;
 /// 单条回收站条目占用高度（含分隔留白），用于滚动区高度与窗口估算。
@@ -20,11 +22,20 @@ const AMBER: Color32 = Color32::from_rgb(192, 123, 42);
 const BORDER: Color32 = Color32::from_rgb(216, 221, 227);
 const MUTED: Color32 = Color32::from_rgb(154, 163, 173);
 
+/// 不可逆删除的二次确认目标；同一目标 3 秒内再点一次才执行。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PurgeKind {
+    Selected(Vec<String>),
+    Clear,
+}
+
 /// 回收站窗口状态：勾选项跨 immediate 视口逐帧保留，last_pos 用于贴靠避让。
 #[derive(Clone, Debug, Default)]
 pub struct TrashState {
     pub selected: std::collections::HashSet<String>,
     pub last_pos: Option<[f32; 2]>,
+    /// 待二次确认的不可逆删除（目标 + 首次点击时刻）。
+    pending_purge: Option<(PurgeKind, Instant)>,
 }
 
 impl TrashState {
@@ -32,9 +43,43 @@ impl TrashState {
         Self::default()
     }
 
-    /// 条目被还原/删除后清掉失效的勾选。
+    /// 条目被还原/删除后清掉失效的勾选与失效的待确认目标。
     pub fn retain(&mut self, entries: &[TrashEntry]) {
         self.selected.retain(|id| entries.iter().any(|e| &e.note.id == id));
+        if let Some((kind, _)) = &self.pending_purge {
+            let valid = match kind {
+                PurgeKind::Clear => !entries.is_empty(),
+                PurgeKind::Selected(ids) => {
+                    ids.iter().all(|id| entries.iter().any(|e| &e.note.id == id))
+                }
+            };
+            if !valid {
+                self.pending_purge = None;
+            }
+        }
+    }
+
+    /// 首次点击只记录待确认；3 秒内同一目标再点一次返回 Some(kind)。
+    pub fn confirm_purge(&mut self, kind: PurgeKind, now: Instant) -> Option<PurgeKind> {
+        let same = match &self.pending_purge {
+            Some((prev, at)) => prev == &kind && now.duration_since(*at) <= Duration::from_secs(3),
+            None => false,
+        };
+        if same {
+            self.pending_purge = None;
+            Some(kind)
+        } else {
+            self.pending_purge = Some((kind, now));
+            None
+        }
+    }
+
+    pub fn pending_purge_kind(&self) -> Option<&PurgeKind> {
+        self.pending_purge.as_ref().map(|(k, _)| k)
+    }
+
+    pub fn clear_pending_purge(&mut self) {
+        self.pending_purge = None;
     }
 }
 
@@ -80,6 +125,12 @@ pub fn show(
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
     }
+    let now = Instant::now();
+    if let Some((_, at)) = &state.pending_purge {
+        if now.duration_since(*at) > Duration::from_secs(3) {
+            state.clear_pending_purge();
+        }
+    }
 
     let inner_w = TRASH_WIDTH - TRASH_MARGIN_X * 2.0;
     ui.set_min_width(inner_w);
@@ -111,6 +162,7 @@ pub fn show(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
         if ui.checkbox(&mut sel_all, crate::i18n::t("全选")).clicked() {
+            state.clear_pending_purge();
             if sel_all {
                 for e in entries {
                     state.selected.insert(e.note.id.clone());
@@ -121,20 +173,33 @@ pub fn show(
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            let pending_selected = state.pending_purge_kind() == Some(&PurgeKind::Selected(selected.clone()));
+            let del_label = if pending_selected {
+                crate::i18n::t("再点一次彻底删除")
+            } else {
+                crate::i18n::t("彻底删除")
+            };
+            let del_text = if pending_selected {
+                RichText::new(del_label).size(12.0).color(BERRY).strong()
+            } else {
+                RichText::new(del_label)
+                    .size(12.0)
+                    .color(if selected.is_empty() { MUTED } else { BERRY })
+            };
             let del = ui.add_enabled(
                 !selected.is_empty(),
-                egui::Button::new(
-                    RichText::new(crate::i18n::t("彻底删除"))
-                        .size(12.0)
-                        .color(if selected.is_empty() { MUTED } else { BERRY }),
-                )
-                .fill(Color32::WHITE)
-                .stroke(egui::Stroke::new(1.0, BORDER))
-                .corner_radius(5.0)
-                .min_size([76.0, 24.0].into()),
+                egui::Button::new(del_text)
+                    .fill(Color32::WHITE)
+                    .stroke(egui::Stroke::new(1.0, BORDER))
+                    .corner_radius(5.0)
+                    .min_size([76.0, 24.0].into()),
             );
             if del.clicked() {
-                actions.push(NoteAction::PurgeTrash(selected.clone()));
+                if let Some(PurgeKind::Selected(ids)) =
+                    state.confirm_purge(PurgeKind::Selected(selected.clone()), now)
+                {
+                    actions.push(NoteAction::PurgeTrash(ids));
+                }
             }
             let restore = ui.add_enabled(
                 !selected.is_empty(),
@@ -145,6 +210,7 @@ pub fn show(
                     .min_size([58.0, 24.0].into()),
             );
             if restore.clicked() {
+                state.clear_pending_purge();
                 actions.push(NoteAction::RestoreTrash(selected.clone()));
             }
         });
@@ -169,6 +235,7 @@ pub fn show(
                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
                     let cb = ui.checkbox(&mut checked, "");
                     if cb.clicked() {
+                        state.clear_pending_purge();
                         if checked {
                             state.selected.insert(e.note.id.clone());
                         } else {
@@ -222,10 +289,26 @@ pub fn show(
 
     ui.separator();
     // 关闭入口只保留标题栏右上角 ×，底部不再重复「关闭」。
-    if ui.add(egui::Button::new(
-        RichText::new(crate::i18n::t("清空回收站")).size(12.0).color(BERRY),
-    ).fill(Color32::WHITE).stroke(egui::Stroke::NONE)).clicked() {
-        actions.push(NoteAction::ClearTrash);
+    let pending_clear = state.pending_purge_kind() == Some(&PurgeKind::Clear);
+    let clear_label = if pending_clear {
+        crate::i18n::t("再点一次清空回收站")
+    } else {
+        crate::i18n::t("清空回收站")
+    };
+    let clear_text = if pending_clear {
+        RichText::new(clear_label).size(12.0).color(BERRY).strong()
+    } else {
+        RichText::new(clear_label).size(12.0).color(BERRY)
+    };
+    if ui.add(egui::Button::new(clear_text)
+        .fill(Color32::WHITE)
+        .stroke(egui::Stroke::NONE))
+        .clicked()
+        && !entries.is_empty()
+    {
+        if let Some(PurgeKind::Clear) = state.confirm_purge(PurgeKind::Clear, now) {
+            actions.push(NoteAction::ClearTrash);
+        }
     }
 
     close
@@ -239,6 +322,29 @@ mod tests {
     fn short_deleted_at_formats_month_day_time() {
         let ts = crate::platform::win32::local_datetime_to_unix(2026, 12, 24, 16, 40).unwrap();
         assert_eq!(short_deleted_at(ts), "12-24 16:40");
+    }
+
+    #[test]
+    fn purge_requires_same_target_within_three_seconds() {
+        let mut st = TrashState::new();
+        let t0 = Instant::now();
+        let target = PurgeKind::Selected(vec!["n1".to_owned()]);
+        assert_eq!(st.confirm_purge(target.clone(), t0), None);
+        // 3 秒内同目标再点一次才执行
+        assert_eq!(
+            st.confirm_purge(target.clone(), t0 + Duration::from_secs(2)),
+            Some(target.clone())
+        );
+        // 超时后需重新两次点击
+        assert_eq!(st.confirm_purge(PurgeKind::Clear, t0), None);
+        assert_eq!(
+            st.confirm_purge(PurgeKind::Clear, t0 + Duration::from_secs(4)),
+            None
+        );
+        assert_eq!(
+            st.confirm_purge(PurgeKind::Clear, t0 + Duration::from_secs(5)),
+            Some(PurgeKind::Clear)
+        );
     }
 
     #[test]

@@ -57,6 +57,8 @@ struct Renderer<'a> {
     pending_prefix: Option<String>,
     /// 是否在 `==高亮==` 区间内。
     highlight: bool,
+    /// 本帧时间戳，用于识别行内 `@时间 [重复规则]` 标记以弱化渲染。
+    now: u64,
     /// 已渲染到的源码行号（用于还原原文真实空行）。
     rendered_through_line: usize,
     /// 展示态里检测到的链接：(屏幕矩形, URL)。渲染后由 note_view 做点击命中。
@@ -103,6 +105,7 @@ impl<'a> Renderer<'a> {
             task_done: false,
             pending_prefix: None,
             highlight: false,
+            now: crate::note::now_sec(),
             rendered_through_line: 0,
             links: Vec::new(),
             open_link: None,
@@ -213,6 +216,45 @@ impl<'a> Renderer<'a> {
             self.fmt.clone()
         };
         self.job.append(s, 0.0, f);
+    }
+
+    /// 追加正文片段，并把其中合法的 `@时间 [重复规则]` 标记缩到 78% 字号、
+    /// 淡化墨色；只改渲染，不改原文。代码块内不做弱化。
+    fn append_with_reminder_marks(&mut self, seg: &str) {
+        if self.in_code_block || !seg.contains('@') {
+            self.append(seg);
+            return;
+        }
+        for line in seg.split_inclusive('\n') {
+            let body = line.trim_end_matches(['\n', '\r']);
+            match crate::reminder::first_stamp_in_line(body, self.now) {
+                Some(m) => {
+                    self.append(&line[..m.start]);
+                    let mut f = self.fmt.clone();
+                    f.font_id.size = crate::ui::reminder_mark_font_size(f.font_id.size);
+                    f.color = crate::ui::reminder_mark_color(f.color);
+                    self.job.append(&body[m.start..m.end], 0.0, f);
+                    self.append(&body[m.end..]);
+                    self.append(&line[body.len()..]);
+                }
+                None => self.append(line),
+            }
+        }
+    }
+
+    /// 追加列表项前缀（圆点/编号/任务标记），并把其实测宽度设为首 section 的
+    /// wrap_indent：egui 只对段落首 section 的 wrap_indent 生效，使折行续行
+    /// 与项目符号后的正文左对齐，而不是顶格回到「•」左侧。
+    fn append_list_prefix(&mut self, prefix: &str, fmt: TextFormat) {
+        let indent = self.ui.fonts_mut(|f| {
+            f.layout_no_wrap(prefix.to_owned(), fmt.font_id.clone(), fmt.color)
+                .size()
+                .x
+        });
+        self.job.append(prefix, 0.0, fmt);
+        if let Some(section) = self.job.sections.last_mut() {
+            section.wrap_indent = indent;
+        }
     }
 
     /// 原文真实空行：画一个只有一行高度的空白 galley，把后续内容下移一行，
@@ -532,7 +574,7 @@ fn render_to_text(
                 if let Some(prefix) = r.pending_prefix.take() {
                     let mut pf = r.base_format_scaled();
                     pf.color = r.ink.gamma_multiply(0.65);
-                    r.job.append(&prefix, 0.0, pf);
+                    r.append_list_prefix(&prefix, pf);
                 }
                 // `==高亮==`：按 `==` 切段，段内加淡蓝底色（截图里的高亮样式）。
                 for part in t.split("==").enumerate() {
@@ -561,7 +603,7 @@ fn render_to_text(
                         sf.color = r.ink.lerp_to_gamma(Color32::from_gray(150), 0.55);
                         r.fmt = sf;
                     }
-                    r.append(seg);
+                    r.append_with_reminder_marks(seg);
                     r.fmt = saved;
                 }
                 if r.highlight {
@@ -577,14 +619,10 @@ fn render_to_text(
             Event::Html(h) | Event::InlineHtml(h) => r.append(&h),
             Event::InlineMath(m) | Event::DisplayMath(m) => r.append(&m),
             Event::FootnoteReference(f) => r.append(&format!("[{f}]")),
-            Event::SoftBreak => {
-                if r.in_code_block {
-                    r.append("\n");
-                } else {
-                    r.append(" ");
-                }
-            }
-            Event::HardBreak => r.append("\n"),
+            // 本程序是记事本式所见即所得：正文里的单个换行必须真换行，
+            // 不能按 CommonMark 软换行折叠成空格（否则编辑态三行，退回显示态变一行）。
+            // 表格单元格内的 SoftBreak 已在上游累加为空格，不受影响。
+            Event::SoftBreak | Event::HardBreak => r.append("\n"),
             Event::Rule => {
                 r.flush();
                 let mut f = r.base_format_scaled();
@@ -597,11 +635,11 @@ fn render_to_text(
                 r.task_done = done;
                 // 任务项自带 ⭕/✔，不再画项目符号圆点。
                 r.pending_prefix = None;
-                // WorkBuddy 上下文：未完成 ⭕、完成 ✔（由删除线联动 - [x] 触发）。
-                let mark = if done { "✔ " } else { "⭕ " };
+                // 未完成 ○、完成 √（由删除线联动 - [x] 触发）；避开 msyh/Segoe UI 缺失的字形。
+                let mark = if done { "√ " } else { "○ " };
                 let mut f = r.base_format_scaled();
                 f.font_id.size = 16.0 * r.scale;
-                r.job.append(mark, 0.0, f);
+                r.append_list_prefix(mark, f);
             },
 
             Event::Start(Tag::Table(_)) => {
@@ -696,6 +734,37 @@ mod edit_tests {
         assert!((15.0 * scale - 22.5).abs() < 0.01);
     }
 
+    /// 行内 `@时间 [重复规则]` 在展示态用 78% 字号与淡化墨色，且原文一字不改。
+    #[test]
+    fn inline_reminder_mark_is_smaller_and_muted_in_display() {
+        egui::__run_test_ui(|ui| {
+            let scale = display_scale(18.0, 1.0);
+            let mut r = super::Renderer::new(
+                ui,
+                Color32::BLACK,
+                egui::FontFamily::Proportional,
+                scale,
+                1.0,
+                1.3,
+            );
+            let src = "交报表 @2026-12-29 09:00 每天 备注";
+            r.append_with_reminder_marks(src);
+            assert_eq!(r.job.text, src, "仅改样式，不改动显示文本");
+            let body = r.job.sections.first().expect("正文节应存在");
+            assert!((body.format.font_id.size - 15.0 * scale).abs() < 0.01);
+            assert_eq!(body.format.color, Color32::BLACK);
+            let mark = r.job.sections.iter()
+                .find(|s| r.job.text[s.byte_range.start.0..s.byte_range.end.0].contains("@2026"))
+                .expect("提醒标记节应存在");
+            assert_eq!(
+                mark.format.font_id.size,
+                crate::ui::reminder_mark_font_size(15.0 * scale)
+            );
+            assert_eq!(mark.format.color, crate::ui::reminder_mark_color(Color32::BLACK));
+            assert!(mark.format.color.a() < 255, "浅纸墨色应淡化");
+        });
+    }
+
     /// 用户实测场景：编号列表、任务列表、项目符号列表、编号列表之间各隔一个真实空行。
     /// 空行补齐不能吃掉列表项尚未落笔的项目符号 / 编号前缀。
     #[test]
@@ -725,11 +794,54 @@ mod edit_tests {
             );
             assert!(lines.contains(&"1.  第一条待办；".to_owned()), "{lines:?}");
             assert!(lines.contains(&"5.  信息回复汇总；".to_owned()), "{lines:?}");
-            assert!(lines.contains(&"⭕ 测试任务列表".to_owned()), "{lines:?}");
+            assert!(lines.contains(&"○ 测试任务列表".to_owned()), "{lines:?}");
             assert!(lines.contains(&"•  测试项目符号列表".to_owned()), "{lines:?}");
             assert!(lines.contains(&"1.  测试编号列表".to_owned()), "{lines:?}");
             // 三个段落间各有一个真实空行（" " 占一行高度）。
             assert_eq!(lines.iter().filter(|l| l.as_str() == " ").count(), 3, "{lines:?}");
+        });
+    }
+
+    /// 回归：编辑态三行纯文本，回到显示态必须仍是三行，不能被 Markdown
+    /// 软换行规则折叠成「第一行 第二行 第三行」（保存的源码本身一直带 \n）。
+    #[test]
+    fn plain_three_lines_keep_line_breaks_in_display() {
+        let src = "第一行\n第二行\n第三行";
+        egui::__run_test_ui(|ui| {
+            let (_links, lines) = render_to_text(
+                ui,
+                src,
+                Color32::BLACK,
+                15.0,
+                1.0,
+                egui::FontFamily::Proportional,
+                1.0,
+            );
+            assert_eq!(lines, vec!["第一行\n第二行\n第三行".to_owned()], "{lines:?}");
+        });
+    }
+
+    /// 回归：列表项前缀必须在首 section 上设 wrap_indent，
+    /// 让长条目折行续行与项目符号后的正文对齐，而非顶格回到「•」左侧。
+    #[test]
+    fn list_prefix_sets_hanging_indent() {
+        egui::__run_test_ui(|ui| {
+            let ink = Color32::BLACK;
+            let family = egui::FontFamily::Proportional;
+            let pf = super::base_format(ink, &family);
+            let bullet_w = {
+                let mut r = super::Renderer::new(ui, ink, family.clone(), 1.0, 1.0, 1.0);
+                r.append_list_prefix("•  ", pf.clone());
+                assert_eq!(r.job.sections.len(), 1);
+                r.job.sections[0].wrap_indent
+            };
+            let numbered_w = {
+                let mut r = super::Renderer::new(ui, ink, family, 1.0, 1.0, 1.0);
+                r.append_list_prefix("12.  ", pf);
+                r.job.sections[0].wrap_indent
+            };
+            assert!(bullet_w > 0.0, "圆点前缀应设置悬挂缩进");
+            assert!(numbered_w > bullet_w, "编号前缀应比圆点更宽");
         });
     }
 }

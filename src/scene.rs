@@ -1,15 +1,15 @@
 //! 便签场景：把一组便签的颜色 / 位置 / 大小 / 置顶 / 锁定状态存成快照，
-//! 一键恢复（托盘菜单 + Ctrl+Alt+1~4）。
+//! 一键恢复（托盘菜单 + Ctrl+Alt+1~5）。
 //!
 //! 场景按便签 id 引用具体便签（而非内容）——便签被删除后恢复时静默跳过。
-//! 每组最多 9 张，最多 4 组，对应四个快捷键。
+//! 每组最多 9 张，最多 5 组，对应五个快捷键。
 //! 快照存 exe 同目录的 `scenes.yaml`，与便签数据分离。
 
 use crate::note::{Mode, Note, NoteColor};
 use serde::{Deserialize, Serialize};
 
-/// 最多 4 组场景（对应 Ctrl+Alt+1~4）。
-pub const MAX_SCENE_GROUPS: usize = 4;
+/// 最多 5 组场景（对应 Ctrl+Alt+1~5）。
+pub const MAX_SCENE_GROUPS: usize = 5;
 /// 每组最多 9 张便签。
 pub const MAX_SCENE_ITEMS: usize = 9;
 
@@ -52,11 +52,15 @@ impl Default for SceneGroup {
     }
 }
 
-/// 场景配置：最多 4 组。
+/// 场景配置：最多 5 组。
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct SceneConfig {
     #[serde(default)]
     pub groups: Vec<SceneGroup>,
+    /// 呼出场景时是否隐藏其他当前可见的便签（含不属于任何场景的便签）。
+    /// 默认 false = 叠加显示，兼容旧 `scenes.yaml`。
+    #[serde(default)]
+    pub hide_others_on_open: bool,
 }
 
 impl SceneConfig {
@@ -64,8 +68,14 @@ impl SceneConfig {
     pub fn display_name(&self, i: usize) -> String {
         match self.groups.get(i) {
             Some(g) if !g.name.trim().is_empty() => g.name.clone(),
-            _ => crate::i18n::fmt("场景 {}", &[&(i + 1)]),
+            _ => crate::i18n::t("新场景").to_owned(),
         }
+    }
+
+    /// 带槽位序号的显示名（如「1  常用」「2  新场景」），与 Ctrl+Alt+1~5 一一对应。
+    /// 序号只在展示层添加，不写进 `name`，避免改名后重复编号或污染数据。
+    pub fn numbered_name(&self, i: usize) -> String {
+        format!("{}  {}", i + 1, self.display_name(i))
     }
 
     /// 确保至少有 n 个组（不足补空组），不超过 MAX_SCENE_GROUPS。
@@ -74,6 +84,79 @@ impl SceneConfig {
             self.groups.push(SceneGroup::default());
         }
     }
+
+    /// 清理所有场景中指向已删除便签的失效 id；返回是否有变化。
+    pub fn prune_missing(&mut self, notes: &[Note]) -> bool {
+        let mut changed = false;
+        for g in &mut self.groups {
+            changed |= prune_missing(g, notes);
+        }
+        changed
+    }
+}
+
+/// 移除场景中对应便签已被删除的失效 id；返回是否有变化。
+pub fn prune_missing(group: &mut SceneGroup, notes: &[Note]) -> bool {
+    let before = group.items.len();
+    group.items.retain(|it| notes.iter().any(|n| n.id == it.id));
+    group.items.len() != before
+}
+
+/// 同键切换的收起判定：组内仍存在且未删除的便签全部可见时收起，否则呼出。
+/// 空组或所有快照都已失效时返回 false（静默无操作）。
+pub fn should_collapse(notes: &[Note], items: &[SceneItem]) -> bool {
+    let existing: Vec<&Note> = items
+        .iter()
+        .filter_map(|it| notes.iter().find(|n| n.id == it.id))
+        .collect();
+    !existing.is_empty() && existing.iter().all(|n| !n.hidden)
+}
+
+/// 收起场景：仅隐藏组内便签并回到展示态，组外便签不动。
+/// 返回实际隐藏的张数。
+pub fn collapse(notes: &mut [Note], items: &[SceneItem]) -> usize {
+    let mut count = 0;
+    for it in items {
+        if let Some(n) = notes.iter_mut().find(|n| n.id == it.id) {
+            n.hidden = true;
+            n.mode = Mode::Display;
+            count += 1;
+        }
+    }
+    count
+}
+
+/// P1 呼出选项：返回「当前可见但不属于目标场景组」的便签 id（含独立便签）。
+pub fn others_to_hide(notes: &[Note], items: &[SceneItem]) -> Vec<String> {
+    notes
+        .iter()
+        .filter(|n| !n.hidden && !items.iter().any(|it| it.id == n.id))
+        .map(|n| n.id.clone())
+        .collect()
+}
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 1.0
+}
+
+/// 统计组内现存的、当前状态与快照不一致的便签数量（位置/尺寸 1px 容差）。
+/// 颜色、锁定、置顶精确比较；正文不参与（场景不存正文）。
+pub fn changed_items(notes: &[Note], items: &[SceneItem]) -> usize {
+    items
+        .iter()
+        .filter(|it| {
+            notes.iter().any(|n| {
+                n.id == it.id
+                    && (n.color != it.color
+                        || n.locked != it.locked
+                        || n.topmost != it.topmost
+                        || !near(n.pos[0], it.pos[0])
+                        || !near(n.pos[1], it.pos[1])
+                        || !near(n.size[0], it.size[0])
+                        || !near(n.size[1], it.size[1]))
+            })
+        })
+        .count()
 }
 
 /// 按 ids 从当前便签集合生成快照：只取存在的便签，最多 MAX_SCENE_ITEMS 张。
@@ -237,8 +320,9 @@ mod tests {
     #[test]
     fn display_name_falls_back_when_empty() {
         let mut cfg = SceneConfig::default();
-        cfg.ensure_groups(4);
-        assert_eq!(cfg.display_name(0), "场景 1");
+        cfg.ensure_groups(MAX_SCENE_GROUPS);
+        assert_eq!(cfg.display_name(0), "新场景");
+        assert_eq!(cfg.numbered_name(4), "5  新场景");
         cfg.groups[0].name = "  工作  ".to_owned();
         assert_eq!(cfg.display_name(0), "  工作  ");
         cfg.groups[1].name = "写作".to_owned();
@@ -246,9 +330,90 @@ mod tests {
     }
 
     #[test]
-    fn ensure_groups_caps_at_four() {
+    fn numbered_name_prefixes_slot_without_mutating_stored_name() {
+        let mut cfg = SceneConfig::default();
+        cfg.ensure_groups(MAX_SCENE_GROUPS);
+        cfg.groups[0].name = "常用".to_owned();
+        assert_eq!(cfg.numbered_name(0), "1  常用");
+        assert_eq!(cfg.numbered_name(1), "2  新场景");
+        assert_eq!(cfg.groups[0].name, "常用", "序号只属于展示层");
+        assert!(cfg.groups[1].name.is_empty(), "默认名不落盘");
+    }
+
+    #[test]
+    fn ensure_groups_caps_at_five() {
         let mut cfg = SceneConfig::default();
         cfg.ensure_groups(9);
-        assert_eq!(cfg.groups.len(), MAX_SCENE_GROUPS);
+        assert_eq!(cfg.groups.len(), 5);
+        assert_eq!(MAX_SCENE_GROUPS, 5);
+        assert!(!cfg.hide_others_on_open, "旧配置默认叠加");
+    }
+
+    #[test]
+    fn prune_missing_removes_deleted_ids() {
+        let notes = vec![note("a", NoteColor::Yellow, [1.0, 1.0], false, false)];
+        let mut cfg = SceneConfig::default();
+        cfg.groups.push(SceneGroup {
+            name: "工作".to_owned(),
+            items: vec![
+                SceneItem::from_note(&notes[0]),
+                SceneItem { id: "gone".to_owned(), ..SceneItem::from_note(&notes[0]) },
+            ],
+        });
+        assert!(cfg.prune_missing(&notes));
+        assert_eq!(cfg.groups[0].items.len(), 1);
+        assert_eq!(cfg.groups[0].items[0].id, "a");
+        assert!(!cfg.prune_missing(&notes), "再次清理应无变化");
+    }
+
+    #[test]
+    fn should_collapse_and_collapse_only_touch_group() {
+        let mut notes = vec![
+            note("a", NoteColor::Yellow, [1.0, 1.0], false, false),
+            note("b", NoteColor::Blue, [2.0, 2.0], false, false),
+            note("c", NoteColor::Green, [3.0, 3.0], false, false),
+        ];
+        notes[0].mode = Mode::Editor;
+        let items = vec![SceneItem::from_note(&notes[0]), SceneItem::from_note(&notes[1])];
+        assert!(should_collapse(&notes, &items), "全可见 → 收起");
+        assert_eq!(collapse(&mut notes, &items), 2);
+        assert!(notes[0].hidden && notes[1].hidden);
+        assert_eq!(notes[0].mode, Mode::Display, "收起时退出编辑态");
+        assert!(!notes[2].hidden, "组外便签不动");
+        assert!(!should_collapse(&notes, &items), "全隐藏 → 呼出");
+        notes[0].hidden = false;
+        assert!(!should_collapse(&notes, &items), "部分可见仍按呼出处理");
+        assert!(!should_collapse(&notes, &[]), "空组返回 false");
+        assert!(!should_collapse(&notes, &[SceneItem {
+            id: "gone".to_owned(), ..items[0].clone()
+        }]), "全失效返回 false");
+    }
+
+    #[test]
+    fn others_to_hide_excludes_group_and_hidden() {
+        let mut notes = vec![
+            note("a", NoteColor::Yellow, [1.0, 1.0], false, false),
+            note("b", NoteColor::Blue, [2.0, 2.0], false, false),
+            note("c", NoteColor::Green, [3.0, 3.0], false, false),
+        ];
+        notes[2].hidden = true;
+        let items = vec![SceneItem::from_note(&notes[0])];
+        assert_eq!(others_to_hide(&notes, &items), vec!["b".to_owned()]);
+    }
+
+    #[test]
+    fn changed_items_uses_tolerance_and_ignores_deleted() {
+        let mut notes = vec![note("a", NoteColor::Yellow, [10.0, 20.0], false, false)];
+        let mut items = vec![SceneItem::from_note(&notes[0])];
+        items.push(SceneItem { id: "gone".to_owned(), ..items[0].clone() });
+        assert_eq!(changed_items(&notes, &items), 0, "未变化");
+        notes[0].pos[0] += 0.5;
+        notes[0].size[1] -= 0.5;
+        assert_eq!(changed_items(&notes, &items), 0, "1px 内抖动不算变化");
+        notes[0].pos[0] += 5.0;
+        assert_eq!(changed_items(&notes, &items), 1, "位移超容差算变化");
+        notes[0].pos[0] = 10.0;
+        notes[0].color = NoteColor::Purple;
+        assert_eq!(changed_items(&notes, &items), 1, "颜色变化算变化");
     }
 }
