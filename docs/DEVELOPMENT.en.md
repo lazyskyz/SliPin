@@ -181,7 +181,12 @@ cp target/x86_64-pc-windows-gnu/release/SliPin.exe dist/
 
 # Verify dependencies: only system DLLs, no VCRUNTIME / MSVCP
 objdump -p dist/SliPin.exe | grep "DLL Name"
+
+# Pre-release privacy check: no build-machine absolute paths or usernames (verifies --remap-path-prefix in .cargo/config.toml)
+python check_release_exe.py dist/SliPin.exe
 ```
+
+**Pre-release checks**: `cargo test`, the `objdump` dependency check, and `check_release_exe.py` must all pass before creating `SliPin-<version>-win64.zip` and `checksums.txt`. The zip contains only the exe, both READMEs, and LICENSE—never user data.
 
 **Running**: double-click `SliPin.exe` in the portable folder. On first launch it creates one blank marigold note with the default "Untitled" title; `slipin.yaml` and `slips/*.md` are written next to the executable and autosaved. Right-click a note for its actions, and use the tray icon to restore hidden notes.
 

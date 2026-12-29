@@ -175,7 +175,12 @@ cp target/x86_64-pc-windows-gnu/release/SliPin.exe dist/
 
 # 依赖检查：应只剩系统 DLL，无 VCRUNTIME / MSVCP
 objdump -p dist/SliPin.exe | grep "DLL Name"
+
+# 发布前脱敏检查：不得含构建机绝对路径 / 用户名（验收 .cargo/config.toml 的 --remap-path-prefix）
+python check_release_exe.py dist/SliPin.exe
 ```
+
+**发布前检查**：`cargo test`、`objdump` 依赖检查和 `check_release_exe.py` 脱敏检查全部通过后，才可生成 `SliPin-<版本>-win64.zip` 与 `checksums.txt`；zip 只放 exe 与中英 README、LICENSE，绝不放用户数据。
 
 **运行说明**：双击与数据同目录的 `SliPin.exe` 即用。首次启动生成一张默认明黄空白便签（标题为「无标题」）；数据 `slipin.yaml` 与 `slips/*.md` 写在 exe 同目录并自动保存。右键便签操作，托盘图标可恢复被隐藏的便签。
 
